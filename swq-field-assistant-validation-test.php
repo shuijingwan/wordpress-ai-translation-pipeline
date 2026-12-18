@@ -23,7 +23,7 @@ class WP_Error {
 }
 
 require __DIR__ . '/sources/slytranslate-installed/inc/TranslationValidator.php';
-require __DIR__ . '/swq-glm52-translation-tuning.php';
+require __DIR__ . '/swq-ai-translation-pipeline.php';
 
 function field_validation_check( bool $condition, string $name ): void {
 	if ( ! $condition ) {
@@ -35,7 +35,7 @@ function field_validation_check( bool $condition, string $name ): void {
 }
 
 function invoke_field_validation_private( string $method, ...$args ) {
-	$reflection = new ReflectionMethod( 'SWQ_GLM52_Translation_Tuning', $method );
+	$reflection = new ReflectionMethod( 'SWQ_AI_Translation_Pipeline', $method );
 	return $reflection->invoke( null, ...$args );
 }
 

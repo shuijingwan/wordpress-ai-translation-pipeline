@@ -92,7 +92,7 @@ namespace SlyTranslate {
 }
 
 namespace {
-	require __DIR__ . '/swq-glm52-translation-tuning.php';
+	require __DIR__ . '/swq-ai-translation-pipeline.php';
 	require __DIR__ . '/sources/slytranslate-installed/inc/TranslationValidator.php';
 	if ( ! GLM53_WORKFLOW_FIXTURE ) {
 		require __DIR__ . '/sources/slytranslate-installed/inc/TranslationRuntime.php';
@@ -102,10 +102,10 @@ namespace {
 		echo "PASS: $name\n";
 	}
 	function private53( string $method, ...$args ) {
-		return ( new \ReflectionMethod( 'SWQ_GLM52_Translation_Tuning', $method ) )->invoke( null, ...$args );
+		return ( new \ReflectionMethod( 'SWQ_AI_Translation_Pipeline', $method ) )->invoke( null, ...$args );
 	}
 	function state53( bool $active ): void {
-		( new \ReflectionProperty( 'SWQ_GLM52_Translation_Tuning', 'state' ) )->setValue( null, [
+		( new \ReflectionProperty( 'SWQ_AI_Translation_Pipeline', 'state' ) )->setValue( null, [
 			'active' => $active, 'post_id' => 1, 'request_count' => 0, 'request_model' => '',
 			'payload_chars' => 0, 'protected_count' => 0, 'max_tokens' => 0,
 		] );
@@ -130,7 +130,7 @@ namespace {
 			public function get_method(): string { return 'POST'; }
 			public function get_json_params(): array { return [ 'model_slug' => $this->model, 'post_id' => 1, 'target_language' => 'en' ]; }
 		};
-		return SWQ_GLM52_Translation_Tuning::intercept_translate_content( null, $request, $request->get_route(), [] );
+		return SWQ_AI_Translation_Pipeline::intercept_translate_content( null, $request, $request->get_route(), [] );
 	}
 
 	if ( GLM53_WORKFLOW_FIXTURE ) {
@@ -161,7 +161,7 @@ namespace {
 			} else {
 				check53( [] === $applied, "$mode never reaches apply or persistence" );
 			}
-			check53( false === ( new \ReflectionProperty( 'SWQ_GLM52_Translation_Tuning', 'state' ) )->getValue()['active'], "$mode clears active state" );
+			check53( false === ( new \ReflectionProperty( 'SWQ_AI_Translation_Pipeline', 'state' ) )->getValue()['active'], "$mode clears active state" );
 		}
 		echo "ALL WORKFLOW TESTS PASSED\n";
 		exit;

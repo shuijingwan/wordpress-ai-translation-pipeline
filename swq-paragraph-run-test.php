@@ -51,10 +51,10 @@ function parse_blocks( string $content ): array {
 	return $blocks;
 }
 
-require __DIR__ . '/swq-glm52-translation-tuning.php';
+require __DIR__ . '/swq-ai-translation-pipeline.php';
 
 function para_invoke( string $method, ...$args ) {
-	return ( new ReflectionMethod( 'SWQ_GLM52_Translation_Tuning', $method ) )->invoke( null, ...$args );
+	return ( new ReflectionMethod( 'SWQ_AI_Translation_Pipeline', $method ) )->invoke( null, ...$args );
 }
 function para_check( bool $condition, string $name ): void {
 	if ( ! $condition ) {

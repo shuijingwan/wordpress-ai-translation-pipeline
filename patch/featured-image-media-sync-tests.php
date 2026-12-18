@@ -187,9 +187,9 @@ function PLL(): MockPolylang {
 	return new MockPolylang( $polylang_post_model, $media_support );
 }
 
-require dirname( __DIR__ ) . '/swq-glm52-translation-tuning.php';
+require dirname( __DIR__ ) . '/swq-ai-translation-pipeline.php';
 
-$class = new ReflectionClass( 'SWQ_GLM52_Translation_Tuning' );
+$class = new ReflectionClass( 'SWQ_AI_Translation_Pipeline' );
 $sync = $class->getMethod( 'sync_featured_image' );
 $find_alt = $class->getMethod( 'find_translated_image_alt_in_content' );
 $read_images = $class->getMethod( 'read_image_attributes_from_content' );

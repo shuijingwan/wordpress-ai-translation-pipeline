@@ -1,16 +1,21 @@
 <?php
 /**
- * Plugin Name: SWQ GLM-5.3 Translation Tuning
- * Description: Tunes GLM-5.3 requests and enables one-shot full-article translation for SlyTranslate with language-aware prompts, safe Plaintext translation, protected structures, and exact post-content persistence.
- * Version: 2026.11.11.1
+ * Plugin Name: SWQ AI Translation Pipeline
+ * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
+ * Version: 2026.12.18.2
  */
 
 defined( 'ABSPATH' ) || exit;
 
-final class SWQ_GLM52_Translation_Tuning {
+final class SWQ_AI_Translation_Pipeline {
 
 	private const REST_ROUTE = '/ai-translate/v1/ai-translate/translate-content/run';
 	private const MODEL_MARKER = 'glm-5.3';
+	private const OPENAI_MODEL = 'gpt-6.2-sol';
+	private const OPENAI_CHAT_ENDPOINT = 'https://openai-api.shuijingwanwq.com:8443/v1/chat/completions';
+	private const OPENAI_MAX_COMPLETION_TOKENS = 128000;
+	private const OPENAI_REASONING_RESERVE = 25000;
+	private const OPENAI_URL_RULE = 'Copy all original URLs and their query strings exactly, including existing affiliate and tracking parameters. Never add, remove, rewrite or reorder URL parameters. Never inject utm_source=chatgpt.com or any other new tracking parameter.';
 	private const NORMAL_MIN_OUTPUT_TOKENS = 65536;
 	private const FULL_ARTICLE_MAX_OUTPUT_TOKENS = 131072;
 	private const FULL_ARTICLE_TIMEOUT = 600;
@@ -30,16 +35,20 @@ final class SWQ_GLM52_Translation_Tuning {
 		'protected_count' => 0,
 		'max_tokens'      => 0,
 	];
+	private static string $selected_model = self::MODEL_MARKER;
 
 	public static function boot(): void {
-		add_filter( 'http_request_args', [ self::class, 'tune_glm52_request' ], PHP_INT_MAX - 10, 2 );
+		add_filter( 'http_request_args', [ self::class, 'tune_model_request' ], PHP_INT_MAX - 10, 2 );
 		// Run before SlyTranslate's priority-1 reasoning-only content promotion.
-		add_filter( 'http_response', [ self::class, 'guard_glm53_response' ], 0, 3 );
+		add_filter( 'http_response', [ self::class, 'guard_model_response' ], 0, 3 );
 		add_filter( 'pre_http_request', [ self::class, 'guard_full_article_request' ], PHP_INT_MAX, 3 );
 		add_filter( 'rest_dispatch_request', [ self::class, 'intercept_translate_content' ], PHP_INT_MAX, 4 );
 	}
 
-	public static function tune_glm52_request( array $args, string $url ): array {
+	public static function tune_model_request( array $args, string $url ): array {
+		if ( self::OPENAI_CHAT_ENDPOINT === $url ) {
+			return self::tune_openai_request( $args );
+		}
 		if ( 'POST' !== strtoupper( (string) ( $args['method'] ?? 'POST' ) ) || ! self::is_zhipu_chat_endpoint( $url ) ) {
 			return $args;
 		}
@@ -105,11 +114,50 @@ final class SWQ_GLM52_Translation_Tuning {
 		return $args;
 	}
 
+	private static function tune_openai_request( array $args ): array {
+		$body = self::decode_request_body( $args['body'] ?? '' );
+		if ( 'POST' !== strtoupper( (string) ( $args['method'] ?? 'GET' ) )
+			|| ! is_string( $body['model'] ?? null ) || ! self::is_openai_model( $body['model'] ) ) {
+			return $args;
+		}
+
+		$budget = self::openai_completion_budget( $body );
+		// Send only the parameters needed for a single, plain-text completion.
+		// This also removes SDK sampling options and provider-specific extensions.
+		$body = [
+			'model'                 => self::OPENAI_MODEL,
+			'messages'              => $body['messages'] ?? [],
+			'reasoning_effort'      => 'high',
+			'max_completion_tokens' => $budget,
+			'stream'                => false,
+		];
+		$encoded = wp_json_encode( $body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		if ( is_string( $encoded ) ) {
+			$args['body'] = $encoded;
+		}
+		$args['timeout'] = max( (int) ( $args['timeout'] ?? 0 ), self::FULL_ARTICLE_TIMEOUT );
+		$args['redirection'] = 0;
+		self::trace_event( 'openai_request_tuned', [ 'model' => self::OPENAI_MODEL, 'max_completion_tokens' => $budget ] );
+		return $args;
+	}
+
+	private static function openai_completion_budget( array $body ): int {
+		// Reserve reasoning space plus one token per message character as a
+		// conservative starting estimate for visible text. Cap at Sol's own limit.
+		return min(
+			self::OPENAI_MAX_COMPLETION_TOKENS,
+			self::OPENAI_REASONING_RESERVE + self::request_message_text_chars( $body )
+		);
+	}
+
 	/**
 	 * Reject incomplete answers before any runtime can promote reasoning_content
 	 * to article text. Only a completed final answer may reach existing validators.
 	 */
-	public static function guard_glm53_response( $response, array $parsed_args, string $url ) {
+	public static function guard_model_response( $response, array $parsed_args, string $url ) {
+		if ( self::OPENAI_CHAT_ENDPOINT === $url ) {
+			return self::guard_openai_response( $response, $parsed_args );
+		}
 		if ( ! is_array( $response )
 			|| ! self::is_zhipu_chat_endpoint( $url )
 			|| 'POST' !== strtoupper( (string) ( $parsed_args['method'] ?? 'GET' ) ) ) {
@@ -162,6 +210,59 @@ final class SWQ_GLM52_Translation_Tuning {
 		return $response;
 	}
 
+	private static function guard_openai_response( $response, array $args ) {
+		$request = self::decode_request_body( $args['body'] ?? '' );
+		if ( 'POST' !== strtoupper( (string) ( $args['method'] ?? 'GET' ) )
+			|| ! is_string( $request['model'] ?? null ) || ! self::is_openai_model( $request['model'] )
+			|| is_wp_error( $response ) ) {
+			return $response;
+		}
+		if ( ! is_array( $response ) ) {
+			return new WP_Error( 'swq_openai_response_invalid', 'GPT-6.2 Sol returned an invalid HTTP response.' );
+		}
+		$status = (int) ( $response['response']['code'] ?? 0 );
+		if ( $status < 200 || $status >= 300 ) {
+			return new WP_Error( 'swq_openai_http_error', sprintf( 'GPT-6.2 Sol returned HTTP %d.', $status ) );
+		}
+		$decoded = is_string( $response['body'] ?? null ) ? self::decode_request_body( $response['body'] ) : [];
+		if ( isset( $decoded['error'] ) || 'chat.completion' !== ( $decoded['object'] ?? null )
+			|| ! is_array( $decoded['choices'] ?? null )
+			|| 1 !== count( $decoded['choices'] ) || ! is_array( $decoded['choices'][0] ?? null ) ) {
+			return new WP_Error( 'swq_openai_response_invalid', 'GPT-6.2 Sol returned no single valid completion choice.' );
+		}
+		if ( self::OPENAI_MODEL !== ( $decoded['model'] ?? null ) ) {
+			return new WP_Error( 'swq_openai_response_model_mismatch', 'The response did not identify GPT-6.2 Sol as its model.' );
+		}
+		$choice = $decoded['choices'][0];
+		$message = $choice['message'] ?? null;
+		$finish = $choice['finish_reason'] ?? null;
+		$budget = (int) ( $request['max_completion_tokens'] ?? 0 );
+		$used = $decoded['usage']['completion_tokens'] ?? 0;
+		if ( 0 !== ( $choice['index'] ?? null ) || ! is_int( $used ) || $used < 0 ) {
+			return new WP_Error( 'swq_openai_response_invalid', 'GPT-6.2 Sol returned invalid completion metadata.' );
+		}
+		if ( 'length' === $finish || ( $budget > 0 && $used >= $budget ) ) {
+			return new WP_Error( 'swq_openai_output_truncated', 'GPT-6.2 Sol exhausted its completion budget.' );
+		}
+		if ( 'stop' !== $finish || ! is_array( $message ) || 'assistant' !== ( $message['role'] ?? null )
+			|| [] !== ( $message['tool_calls'] ?? [] ) || null !== ( $message['function_call'] ?? null ) ) {
+			return new WP_Error( 'swq_openai_response_incomplete', 'GPT-6.2 Sol did not return a completed text answer.' );
+		}
+		if ( null !== ( $message['refusal'] ?? null ) && '' !== $message['refusal'] ) {
+			return new WP_Error( 'swq_openai_refusal', 'GPT-6.2 Sol refused the translation.' );
+		}
+		$content = $message['content'] ?? null;
+		if ( ! is_string( $content ) || '' === trim( $content ) ) {
+			return new WP_Error( 'swq_openai_final_content_missing', 'GPT-6.2 Sol returned no final translation text.' );
+		}
+		if ( self::$state['active'] && self::OPENAI_MODEL === self::$selected_model
+			&& 1 === self::$state['request_count'] && ! empty( self::$state['request_allowed'] ) ) {
+			self::$state['verified_content'] = $content;
+		}
+		self::trace_event( 'openai_response_checked', [ 'model' => self::OPENAI_MODEL, 'finish_reason' => $finish, 'completion_tokens' => $used ] );
+		return $response;
+	}
+
 	public static function guard_full_article_request( $preempt, array $parsed_args, string $url ) {
 		if (
 			self::is_zhipu_chat_endpoint( $url )
@@ -180,11 +281,11 @@ final class SWQ_GLM52_Translation_Tuning {
 			);
 		}
 
-		if (
-			! self::$state['active']
-			|| ! self::is_zhipu_chat_endpoint( $url )
-			|| 'POST' !== strtoupper( (string) ( $parsed_args['method'] ?? 'GET' ) )
-		) {
+		// Model discovery may perform GET/HEAD requests. During a raw translation
+		// all generation attempts (including other connector protocols) must pass
+		// this guard before any provider sees the article.
+		$method = strtoupper( (string) ( $parsed_args['method'] ?? 'GET' ) );
+		if ( ! self::$state['active'] || in_array( $method, [ 'GET', 'HEAD' ], true ) ) {
 			return $preempt;
 		}
 
@@ -194,25 +295,50 @@ final class SWQ_GLM52_Translation_Tuning {
 			[ 'request_count' => self::$state['request_count'] ]
 		);
 		$body = self::decode_request_body( $parsed_args['body'] ?? '' );
-		$model = strtolower( trim( (string) ( $body['model'] ?? '' ) ) );
+		$model = is_string( $body['model'] ?? null ) ? strtolower( trim( $body['model'] ) ) : '';
 		self::$state['request_model'] = $model;
 
-		if ( ! self::is_glm53_model( $model ) ) {
+		if ( self::$state['request_count'] > 1 ) {
+			return new WP_Error(
+				'swq_full_article_second_request_blocked',
+				'Each raw translation allows exactly one model request. A retry or fallback request was blocked.'
+			);
+		}
+
+		if ( self::$selected_model !== $model ) {
 			return new WP_Error(
 				'swq_full_article_request_model_mismatch',
 				sprintf(
-					'Full-article translation requires GLM-5.3, but the actual request used "%s".',
+					'Translation requires %s, but the actual request used "%s".',
+					self::$selected_model,
 					'' !== $model ? $model : 'unknown'
 				)
 			);
 		}
 
-		if ( self::$state['request_count'] > 1 ) {
+		$openai = self::OPENAI_MODEL === self::$selected_model;
+		if ( 'POST' !== $method || ( $openai ? self::OPENAI_CHAT_ENDPOINT !== $url : ! self::is_zhipu_chat_endpoint( $url ) ) ) {
 			return new WP_Error(
-				'swq_full_article_second_request_blocked',
-				'Full-article translation allows exactly one model request. A retry or fallback request was blocked.'
+				'swq_full_article_request_provider_mismatch',
+				'The actual translation endpoint does not match the selected model provider.'
 			);
 		}
+		if ( $openai ) {
+			$budget = $body['max_completion_tokens'] ?? null;
+			if ( self::OPENAI_MODEL !== ( $body['model'] ?? null ) || 'high' !== ( $body['reasoning_effort'] ?? null )
+				|| false !== ( $body['stream'] ?? null ) || self::openai_completion_budget( $body ) !== $budget
+				|| 0 !== ( $parsed_args['redirection'] ?? null ) || ! is_array( $body['messages'] ?? null )
+				|| (float) ( $parsed_args['timeout'] ?? 0 ) < self::FULL_ARTICLE_TIMEOUT
+				|| self::request_message_text_chars( $body ) < 1
+				|| array_diff( array_keys( $body ), [ 'model', 'messages', 'reasoning_effort', 'max_completion_tokens', 'stream' ] ) ) {
+				return new WP_Error( 'swq_openai_request_invalid', 'GPT-6.2 Sol request parameters were invalid after HTTP filters.' );
+			}
+			if ( false !== $preempt ) {
+				return is_wp_error( $preempt ) ? $preempt : new WP_Error( 'swq_openai_request_preempted', 'GPT-6.2 Sol request was preempted before transport.' );
+			}
+			self::$state['max_tokens'] = $budget;
+		}
+		self::$state['request_allowed'] = true;
 
 		return $preempt;
 	}
@@ -268,8 +394,8 @@ final class SWQ_GLM52_Translation_Tuning {
 			]
 		);
 
-		if ( ! self::is_glm53_model( $model_slug ) ) {
-			self::trace_event( 'rest_bypassed', [ 'reason' => 'model_slug_not_glm53' ] );
+		if ( ! self::is_glm53_model( $model_slug ) && ! self::is_openai_model( $model_slug ) ) {
+			self::trace_event( 'rest_bypassed', [ 'reason' => 'model_slug_not_supported' ] );
 			return $dispatch_result;
 		}
 
@@ -286,9 +412,11 @@ final class SWQ_GLM52_Translation_Tuning {
 
 		self::trace_event( 'rest_intercept_entered' );
 
+		$previous_model = self::$selected_model;
+		self::$selected_model = strtolower( trim( $model_slug ) );
 		try {
 			$result = SlyTranslate\TranslationRuntime::with_model_slug_override(
-				[ 'model_slug' => $model_slug ],
+				[ 'model_slug' => self::OPENAI_MODEL === self::$selected_model ? self::OPENAI_MODEL : $model_slug ],
 				static fn() => self::run_full_article_job( $input )
 			);
 
@@ -310,6 +438,8 @@ final class SWQ_GLM52_Translation_Tuning {
 				]
 			);
 			throw $throwable;
+		} finally {
+			self::$selected_model = $previous_model;
 		}
 	}
 
@@ -412,6 +542,9 @@ final class SWQ_GLM52_Translation_Tuning {
 				$non_content_units[] = $unit;
 			}
 		}
+		if ( self::OPENAI_MODEL === self::$selected_model && 1 !== count( $content_units ) ) {
+			return new WP_Error( 'swq_openai_content_unit_count_invalid', 'GPT-6.2 Sol requires exactly one full article content unit.' );
+		}
 
 		/*
 		 * Translate short fields before the expensive full-article request.
@@ -479,6 +612,15 @@ final class SWQ_GLM52_Translation_Tuning {
 
 			if ( is_wp_error( $translated ) ) {
 				return $translated;
+			}
+			// PolylangAdapter sanitizes titles and string meta on apply. Reject
+			// URLs that this existing operation would alter (e.g. percent escapes)
+			// before any article is created or updated, including skipped titles.
+			if ( self::OPENAI_MODEL === self::$selected_model && in_array( $field, [ 'title', 'meta' ], true ) ) {
+				$urls = self::validate_exact_urls( $source, sanitize_text_field( (string) $translated ) );
+				if ( is_wp_error( $urls ) ) {
+					return self::wrap_field_error( $urls, $post_id, $field, $id, $source, (string) $translated );
+				}
 			}
 
 			if ( 'content' === $field ) {
@@ -1288,6 +1430,39 @@ final class SWQ_GLM52_Translation_Tuning {
 		return true;
 	}
 
+	/** Scope provider verification to each OpenAI raw call, including independent fields. */
+	private static function translate_raw( string $text, string $to, string $from, string $prompt ) {
+		if ( self::OPENAI_MODEL !== self::$selected_model ) {
+			return SlyTranslate\TranslationRuntime::translate_text_raw( $text, $to, $from, $prompt );
+		}
+
+		$previous_state = self::$state;
+		$full_article = self::$state['active'];
+		if ( ! $full_article ) {
+			self::$state = [
+				'active' => true, 'request_count' => 0, 'request_model' => '', 'max_tokens' => 0,
+			];
+		}
+		self::$state['verified_content'] = null;
+		try {
+			$result = SlyTranslate\TranslationRuntime::translate_text_raw( $text, $to, $from, $prompt );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			if ( 1 !== self::$state['request_count'] || empty( self::$state['request_allowed'] )
+				|| ! is_string( self::$state['verified_content'] ) || ! is_string( $result )
+				|| trim( self::$state['verified_content'] ) !== trim( $result ) ) {
+				return new WP_Error( 'swq_openai_unverified_translation', 'The translation did not come from one verified GPT-6.2 Sol response.' );
+			}
+			return $result;
+		} finally {
+			unset( self::$state['verified_content'] );
+			if ( ! $full_article ) {
+				self::$state = $previous_state;
+			}
+		}
+	}
+
 	private static function translate_field_value(
 		string $source,
 		string $to,
@@ -1298,6 +1473,9 @@ final class SWQ_GLM52_Translation_Tuning {
 		string $additional_prompt
 	) {
 		$prompt = self::build_field_prompt( $additional_prompt, $field, $to );
+		if ( self::OPENAI_MODEL === self::$selected_model ) {
+			$prompt .= "\n" . self::OPENAI_URL_RULE;
+		}
 		self::trace_event(
 			'field_raw_started',
 			[
@@ -1308,7 +1486,7 @@ final class SWQ_GLM52_Translation_Tuning {
 		);
 
 		try {
-			$result = SlyTranslate\TranslationRuntime::translate_text_raw(
+			$result = self::translate_raw(
 				$source,
 				$to,
 				$from,
@@ -1343,6 +1521,12 @@ final class SWQ_GLM52_Translation_Tuning {
 				$source,
 				$translated
 			);
+		}
+		if ( self::OPENAI_MODEL === self::$selected_model ) {
+			$urls = self::validate_exact_urls( $source, $translated );
+			if ( is_wp_error( $urls ) ) {
+				return self::wrap_field_error( $urls, $post_id, $field, $unit_id, $source, $translated );
+			}
 		}
 
 		if ( ! class_exists( 'SlyTranslate\TranslationValidator' ) ) {
@@ -1506,6 +1690,9 @@ final class SWQ_GLM52_Translation_Tuning {
 		$prompt_parts[] = self::build_content_prompt( $to );
 
 		$full_prompt = implode( "\n\n", $prompt_parts );
+		if ( self::OPENAI_MODEL === self::$selected_model ) {
+			$full_prompt .= "\n" . self::OPENAI_URL_RULE;
+		}
 		self::$state = [
 			'active'          => true,
 			'post_id'         => $post_id,
@@ -1518,7 +1705,8 @@ final class SWQ_GLM52_Translation_Tuning {
 
 		error_log(
 			sprintf(
-				'[SWQ GLM-5.3 Full Article] start post_id=%d payload_chars=%d protected_tokens=%d',
+				'[SWQ %s Full Article] start post_id=%d payload_chars=%d protected_tokens=%d',
+				strtoupper( self::$selected_model ),
 				$post_id,
 				self::$state['payload_chars'],
 				self::$state['protected_count']
@@ -1537,7 +1725,7 @@ final class SWQ_GLM52_Translation_Tuning {
 		);
 
 		try {
-			$result = SlyTranslate\TranslationRuntime::translate_text_raw( $model_payload, $to, $from, $full_prompt );
+			$result = self::translate_raw( $model_payload, $to, $from, $full_prompt );
 		} catch ( Throwable $throwable ) {
 			$result = new WP_Error( 'swq_full_article_exception', $throwable->getMessage() );
 		} finally {
@@ -1559,7 +1747,8 @@ final class SWQ_GLM52_Translation_Tuning {
 		if ( is_wp_error( $result ) ) {
 			error_log(
 				sprintf(
-					'[SWQ GLM-5.3 Full Article] failed post_id=%d requests=%d model=%s error=%s',
+					'[SWQ %s Full Article] failed post_id=%d requests=%d model=%s error=%s',
+					strtoupper( self::$selected_model ),
 					$post_id,
 					$state['request_count'],
 					$state['request_model'],
@@ -1575,12 +1764,18 @@ final class SWQ_GLM52_Translation_Tuning {
 				sprintf( 'Full-article translation expected exactly one model request, but observed %d.', $state['request_count'] )
 			);
 		}
+		if ( empty( $state['request_allowed'] ) ) {
+			return new WP_Error( 'swq_full_article_request_not_allowed', 'The selected model request was never allowed.' );
+		}
 
 		$raw_model_response = (string) $result;
 		$translated_payload = self::unwrap_model_output( $raw_model_response );
 		$tail_guard         = self::remove_translation_tail_guard( $translated_payload );
 		$translated_payload = $tail_guard['translated'];
 		self::log_translation_tail_guard( $tail_guard );
+		if ( self::OPENAI_MODEL === self::$selected_model && 'present' !== $tail_guard['translation_tail_guard_status'] ) {
+			return new WP_Error( 'swq_openai_tail_guard_invalid', 'GPT-6.2 Sol did not return the complete translation tail marker.' );
+		}
 
 		preg_match_all( self::PROTECTED_TOKEN_REGEX, $payload, $source_token_matches );
 		$expected_tokens = isset( $source_token_matches[0] ) && is_array( $source_token_matches[0] )
@@ -1650,6 +1845,20 @@ final class SWQ_GLM52_Translation_Tuning {
 			return $plaintext_validation;
 		}
 
+		if ( self::OPENAI_MODEL === self::$selected_model ) {
+			$markup = self::validate_openai_markup( $payload, $translated_payload );
+			if ( is_wp_error( $markup ) ) {
+				return $markup;
+			}
+			// Check every model-visible URL, including logical Plaintext and alt
+			// values, before Gutenberg serializes them into JSON and render HTML.
+			// The remaining URLs live in exact source tokens or image attributes.
+			$urls = self::validate_exact_urls( $payload, $translated_payload );
+			if ( is_wp_error( $urls ) ) {
+				return $urls;
+			}
+		}
+
 		$translation_validation = self::validate_translation( $payload, $translated_payload, $to );
 		if ( is_wp_error( $translation_validation ) ) {
 			return $translation_validation;
@@ -1707,10 +1916,12 @@ final class SWQ_GLM52_Translation_Tuning {
 
 		error_log(
 			sprintf(
-				'[SWQ GLM-5.3 Full Article] success post_id=%d requests=%d model=%s max_tokens=%d source_chars=%d payload_chars=%d output_chars=%d protected_tokens=%d chunk_fallback=disabled',
+				'[SWQ %s Full Article] success post_id=%d requests=%d model=%s %s=%d source_chars=%d payload_chars=%d output_chars=%d protected_tokens=%d chunk_fallback=disabled',
+				strtoupper( self::$selected_model ),
 				$post_id,
 				$state['request_count'],
 				$state['request_model'],
+				self::OPENAI_MODEL === self::$selected_model ? 'max_completion_tokens' : 'max_tokens',
 				$state['max_tokens'],
 				self::char_length( $content ),
 				$state['payload_chars'],
@@ -1722,6 +1933,72 @@ final class SWQ_GLM52_Translation_Tuning {
 		return $restored;
 	}
 
+
+	/**
+	 * Compare link values in order, retaining duplicates and every query byte.
+	 * Include visible URLs, link attributes (including relative URLs) and
+	 * Markdown destinations. Never sanitize or rewrite the translated links.
+	 */
+	private static function validate_exact_urls( string $source, string $translated ) {
+		$signature = static function ( string $text ): ?array {
+			// A slash escaped in a Gutenberg JSON string represents the same URL.
+			$text = str_replace( '\/', '/', $text );
+			$pattern = <<<'REGEX'
+~(?:\b(?:https?|ftp)://|\b(?:mailto|tel):|\bwww\.|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d+)?(?=[/?#])|(?<![\w:/])//(?=[a-z0-9\[])|(?<![\w:/])/(?!/)(?=[^\s<>"'\\]*\?)|(?<![\w:/])(?:[a-z0-9._%\~-]+/)*[a-z0-9._%\~-]*\?(?=[a-z0-9._%\~-]+=))[^\s<>"'\\、。，；！？：）》】」』]+~iu
+REGEX;
+			$attributes = <<<'REGEX'
+~(?<![\w:-])(href|src|srcset|action|formaction|poster|cite|background|longdesc|data|xlink:href|data-src|data-srcset|data-href|data-url)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))~iu
+REGEX;
+			if ( false === preg_match_all( $pattern, $text, $urls )
+				|| false === preg_match_all( $attributes, $text, $links, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL )
+				|| false === preg_match_all( '~\]\(\s*(?:<([^>]+)>|([^\s<>]+))~u', $text, $markdown, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL ) ) {
+				return null;
+			}
+			return [
+				$urls[0],
+				array_map( static fn( array $link ): array => [ strtolower( $link[1] ), $link[2] ?? $link[3] ?? $link[4] ], $links ),
+				array_map( static fn( array $link ): string => $link[1] ?? $link[2], $markdown ),
+				substr_count( strtolower( $text ), 'utm_source=chatgpt.com' ),
+			];
+		};
+		$expected = $signature( $source );
+		if ( null === $expected || $expected !== $signature( $translated ) ) {
+			return new WP_Error( 'swq_openai_url_drift', 'One or more original URLs or query parameters changed during translation.' );
+		}
+		return true;
+	}
+
+	/** Keep existing HTML tags and registered shortcodes, allowing paragraph-run reflow. */
+	private static function validate_openai_markup( string $source, string $translated ) {
+		$signature = static function ( string $payload ): ?array {
+			$payload = preg_replace( '~SWQ(?:PLAIN|ALT)START(\d{6})END.*?SWQ(?:PLAIN|ALT)STOP\1END~s', '', $payload );
+			if ( ! is_string( $payload ) ) {
+				return null;
+			}
+			$payload = preg_replace_callback(
+				'~SWQPARARUNSTART(\d{6})END(.*?)SWQPARARUNSTOP\1END~s',
+				static fn( array $run ): string => $run[1] . str_replace( [ '<p>', '</p>' ], '', $run[2] ),
+				$payload
+			);
+			if ( ! is_string( $payload )
+				|| false === preg_match_all( '~</?[a-z][a-z0-9:-]*\b(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>~i', $payload, $tags )
+				|| false === preg_match_all( '~\[/?([A-Za-z][A-Za-z0-9_-]*)(?:\s+[^\]\r\n]*)?/?\]~u', $payload, $codes, PREG_SET_ORDER ) ) {
+				return null;
+			}
+			$shortcodes = [];
+			foreach ( $codes as $code ) {
+				if ( ! function_exists( 'shortcode_exists' ) || shortcode_exists( $code[1] ) ) {
+					$shortcodes[] = $code[0];
+				}
+			}
+			return [ $tags[0], $shortcodes ];
+		};
+		$expected = $signature( $source );
+		if ( null === $expected || $expected !== $signature( $translated ) ) {
+			return new WP_Error( 'swq_openai_markup_drift', 'Original HTML tags or shortcodes changed during translation.' );
+		}
+		return true;
+	}
 
 	private static function protect_content( string $content ) {
 		if ( preg_match( self::PROTECTED_TOKEN_REGEX, $content )
@@ -3324,7 +3601,8 @@ final class SWQ_GLM52_Translation_Tuning {
 		self::trace_event( 'translation_tail_guard', $log_data );
 		error_log(
 			sprintf(
-				'[SWQ GLM-5.3 Full Article] translation_tail_guard_expected=%s translation_tail_guard_status=%s translation_tail_guard_count=%d',
+				'[SWQ %s Full Article] translation_tail_guard_expected=%s translation_tail_guard_status=%s translation_tail_guard_count=%d',
+				strtoupper( self::$selected_model ),
 				$log_data['translation_tail_guard_expected'] ? 'true' : 'false',
 				$log_data['translation_tail_guard_status'],
 				$log_data['translation_tail_guard_count']
@@ -3422,7 +3700,7 @@ final class SWQ_GLM52_Translation_Tuning {
 
 		self::trace_event( 'protected_token_tail_repair', $diagnostic );
 		error_log(
-			'[SWQ GLM-5.3 Full Article] '
+			'[SWQ ' . strtoupper( self::$selected_model ) . ' Full Article] '
 			. implode(
 				' ',
 				array_map(
@@ -4026,6 +4304,10 @@ PROMPT;
 		return self::MODEL_MARKER === strtolower( trim( $model ) );
 	}
 
+	private static function is_openai_model( string $model ): bool {
+		return self::OPENAI_MODEL === strtolower( trim( $model ) );
+	}
+
 	private static function is_zhipu_chat_endpoint( string $url ): bool {
 		$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
 		$path = (string) wp_parse_url( $url, PHP_URL_PATH );
@@ -4106,4 +4388,4 @@ PROMPT;
 	}
 }
 
-SWQ_GLM52_Translation_Tuning::boot();
+SWQ_AI_Translation_Pipeline::boot();

@@ -5,7 +5,7 @@
 本仓库用于记录和维护 WordPress 中文技术文章的英文翻译流程，主要涉及：
 
 - SlyTranslate 定制与调用流程；
-- 智谱 GLM 翻译质量优化；
+- 智谱 GLM 与 OpenAI GPT 翻译质量优化；
 - Gutenberg 区块和 HTML 结构保护；
 - 代码块、短代码、URL、路径和产品名保护；
 - Polylang 中英文文章与媒体关系；
@@ -23,7 +23,7 @@
 - WordPress 与 Gutenberg；
 - Polylang；
 - SlyTranslate；
-- 智谱 GLM；
+- 智谱 GLM、OpenAI GPT；
 - PHP；
 - 站点专用 MU Plugin。
 
@@ -31,7 +31,7 @@
 
 ## 仓库结构
 
-- `swq-glm52-translation-tuning.php`：当前维护及后续部署取件来源，运行逻辑仅支持 GLM-5.3；保留原部署文件名和历史类名，避免重复加载 MU Plugin。
+- `swq-ai-translation-pipeline.php`：当前正式维护及部署取件来源，正式生产版本 `2026.12.18.2`，支持 GLM-5.3 和 GPT-6.2 Sol High 整篇翻译，使用统一的 `SWQ_AI_Translation_Pipeline` 类。
 - `polylang-batch-zh-to-en-tags.php`：当前正式标签维护脚本，在 WordPress 加载前统一使用 admin 域名的对象缓存命名空间。2026-12-09 已部署，9778 个历史标签映射审计通过，新增标签端到端验收待完成。
 - `sources/`：分析和复现所需的源码快照；其中可能包含安装态第三方插件源码。
 - `patch/`：测试、补丁、候选实现和验证工具。
@@ -43,6 +43,12 @@
 
 GLM-5.3 迁移的来源核对、参数依据及离线验证说明见 [本地迁移记录](analysis/glm53-migration-local.md)。`sources/mu-plugins/swq-glm52-translation-tuning.php` 保留为历史 GLM-5.2 快照，不作为 GLM-5.3 部署文件。
 
+GPT-6.2 Sol High 的本地适配、供应商防护、接口兼容性及验收方案见 [OpenAI 本地适配记录](analysis/openai-sol-integration-local.md)。
+
+正式文件的供应商无关命名调整、生产切换和验收记录见 [MU Plugin 命名及部署记录](analysis/ai-translation-pipeline-rename-deployment.md)。
+
+OpenAI 网关上游 IPv6 不可达导致的 HTTP 502 已由维护者修复；阿里云连续 12 次无鉴权模型列表请求均返回预期 HTTP 401。修复后的短文、代表性长文生产验收均已通过，故障根因、修复、实际请求、结构与语义验证及用量记录见 [GPT-6.2 Sol High 生产验收](analysis/openai-sol-production-acceptance-20261218.md)。
+
 ## 测试
 
 特色图片媒体附件与 alt 同步相关测试可通过以下命令运行：
@@ -52,7 +58,7 @@ php patch/featured-image-media-sync-tests.php
 php patch/featured-image-sync-tests.php
 ```
 
-旧 `patch/run-featured-image-tests.sh` 要求维护文件与历史快照 SHA 相同；两份文件已独立演进，当前直接运行上述 PHP 测试。
+`bash patch/run-featured-image-tests.sh` 可检查当前正式文件语法并运行当前特色图片媒体同步测试，同时单独校验历史源码快照语法。
 
 Plaintext 区块完整性、受保护 Token 和相邻 Token 修复测试可通过以下命令运行：
 
@@ -66,6 +72,7 @@ php swq-paragraph-run-test.php
 php swq-field-assistant-validation-test.php
 php swq-glm53-migration-test.php
 php swq-glm53-migration-test.php --workflow
+php swq-openai-sol-test.php
 ```
 
 测试使用轻量 mock/stub 验证站点专用逻辑，不能替代与目标 WordPress、Polylang 和 SlyTranslate 版本一致的集成测试。

@@ -13,10 +13,10 @@ class WP_Error {
 	public function get_error_data() { return $this->data; }
 }
 
-require __DIR__ . '/swq-glm52-translation-tuning.php';
+require __DIR__ . '/swq-ai-translation-pipeline.php';
 
 function invoke_private( string $method, ...$args ) {
-	$reflection = new ReflectionMethod( 'SWQ_GLM52_Translation_Tuning', $method );
+	$reflection = new ReflectionMethod( 'SWQ_AI_Translation_Pipeline', $method );
 	return $reflection->invoke( null, ...$args );
 }
 
