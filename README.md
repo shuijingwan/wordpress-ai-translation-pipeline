@@ -73,6 +73,10 @@ P2 在已冻结的 P0/P1 基线上完成生产翻译配置、运行限制、历�
 
 历史标签审计使用 `tools/p2-readonly-inventory.php`、`tools/p2-tag-audit.py` 和 `tools/p2-tag-preview.php`；后者在专用隔离库调用已有 P0 核心预览逻辑。原始生产快照不纳入 Git。缓存兼容 P2 checkpoint `4864c27126db029182c2be740c301954f9231960` 修复译文发布/撤回后其他语言页面的精准缓存失效。完整测试、审计数据及上线授权边界见 [P2 工程报告](analysis/multilingual-p2-20261220.md)。生产继续保持只读。
 
+## 多语言 P3 真实日语翻译工程验收
+
+在 P2 checkpoint 上完成三篇真实原文的隔离日语翻译，模型为 `gpt-6.2-sol`、`xhigh`。55 次真实生成全部取得有效计量，标准费用估算 USD 0.262347，未部署生产。13834 的源文原有空段落首次触发严格校验，P3 修复共享固定段落边界并原样重放此前三个真实响应，未重新付费生成。三篇均保留隔离草稿，通过 176 项实际关系/结构校验、67 项公开复制库 SEO/渲染检查。语言质量须另行人工复核。完整验收及私有审核材料路径见 [P3 正式工程记录](analysis/multilingual-p3-20261220.md)。
+
 ## 博客链接清理插件兼容性
 
 博客链接清理 MU Plugin 的正式源码、独立测试、安装说明和生产部署记录已迁至公开的 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 仓库。独立仓库初始提交为 [2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3](https://github.com/shuijingwan/wordpress-blog-link-sanitizer/commit/2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3)。源自本仓库的原始提交为 [b578ca7c409ace38b4a2307eb93efe10856aa5fd](https://github.com/shuijingwan/wordpress-ai-translation-pipeline/commit/b578ca7c409ace38b4a2307eb93efe10856aa5fd)。正式插件版本仍为 `2026.12.19.1`，原提交、独立仓库远端及只读核验的生产文件 SHA-256 均为 `069b7e83545d2790292abb730fb595df8fb7d71d7d0fd564ffe71152684144d8`。本次仓库归属调整未执行生产部署。

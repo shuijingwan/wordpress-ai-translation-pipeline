@@ -93,6 +93,23 @@ para_check( 2 === substr_count( $protected['payload'], 'SWQSTRUCT' ), 'ordinary 
 $single = protect( para( 'Only one' ) );
 para_check( 1 === count( $single['paragraph_runs'] ), 'a single eligible top-level paragraph forms one run' );
 
+// P3: the real source may contain an authored empty layout paragraph. Keep
+// that exact boundary while still rejecting empty or punctuation-only output
+// invented inside ordinary prose runs.
+$fixed_source = para( 'A' ) . para( '' ) . para( 'B' ) . para( '——' ) . para( 'C' );
+$fixed = protect( $fixed_source );
+para_check( 5 === count( $fixed['paragraph_runs'] ), 'authored blank and punctuation paragraphs split surrounding prose runs' );
+para_check( '<p></p>' === $fixed['paragraph_runs'][1]['fixed_html'] && '<p>——</p>' === $fixed['paragraph_runs'][3]['fixed_html'], 'source authored fixed HTML is retained' );
+para_check( true === validate_runs( $fixed['payload'], $fixed['paragraph_runs'] ), 'source authored fixed paragraphs pass strict validation unchanged' );
+$fixed_restored = restore_runs( $fixed['payload'], $fixed['paragraph_runs'] );
+para_check( ! is_wp_error( $fixed_restored ) && str_contains( $fixed_restored, "<!-- wp:paragraph -->\n<p></p>\n<!-- /wp:paragraph -->" ), 'fixed paragraph restores exactly' );
+foreach ( [ '<p>added</p>', '<p> </p>', '<p></p><p></p>', '' ] as $drift ) {
+	$changed = str_replace( '<p></p>', $drift, $fixed['payload'] );
+	para_check( is_wp_error( validate_runs( $changed, $fixed['paragraph_runs'] ) ), 'changed authored blank paragraph is rejected: ' . $drift );
+}
+para_check( para_invoke( 'paragraph_run_block_signature', $fixed_source ) !== para_invoke( 'paragraph_run_block_signature', para( 'A' ) . para( 'B' ) . para( '——' ) . para( 'C' ) ), 'removing a source authored blank changes the full block signature' );
+para_check( para_invoke( 'paragraph_run_block_signature', para( 'A' ) . para( 'B' ) ) !== para_invoke( 'paragraph_run_block_signature', para( 'A' ) . para( '' ) . para( 'B' ) ), 'inserting a blank into ordinary prose changes the full block signature' );
+
 foreach ( [
 	'image' => para( 'A' ) . block( 'image', '<figure><img src="x"></figure>' ) . para( 'B' ),
 	'quote' => para( 'A' ) . block( 'quote', '<blockquote><p>Q</p></blockquote>' ) . para( 'B' ),
@@ -285,5 +302,6 @@ para_check( $post_5050_paths !== $post_5079_paths, 'different posts cannot overw
 $prompt = para_invoke( 'build_content_prompt', 'en' );
 para_check( str_contains( $prompt, 'SWQPARARUNSTART' ) && str_contains( $prompt, '一个或多个顶层且无 attributes 的 <p>' ), 'prompt contains paragraph-run rules' );
 para_check( str_contains( $prompt, '不得留下仅包含句号、逗号、冒号、分号、括号或其他标点符号的独立 paragraph' ), 'prompt forbids punctuation-only standalone paragraphs' );
+para_check( str_contains( $prompt, '该区域是固定排版边界，必须逐字符保留其中的原始 <p>...</p>' ), 'prompt requires exact preservation of source-authored fixed paragraph boundaries' );
 
 echo "ALL TESTS PASSED\n";

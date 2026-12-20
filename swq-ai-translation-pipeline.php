@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.3
+ * Version: 2026.12.20.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -26,7 +26,7 @@ final class SWQ_AI_Translation_Pipeline {
 	private const FULL_ARTICLE_TIMEOUT = 600;
 	private const FULL_ARTICLE_RUNAWAY_OUTPUT_RATIO = 6.0;
 	private const TRACE_FILE = '/tmp/swq-glm53-execution-trace.jsonl';
-	private const PROMPT_POLICY_VERSION = '2026-12-20-v14';
+	private const PROMPT_POLICY_VERSION = '2026-12-20-v15';
 	private const TRANSLATION_TAIL_GUARD = 'SWQTRANSLATIONTAILGUARDEND';
 	private const PROTECTED_TOKEN_REGEX = '/SWQ(?:BLOCK|INLINE|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)\d{6}END/';
 	private const PROTECTED_TOKEN_LIKE_REGEX = '/SWQ(?:BLOCK|INLINE|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)\d+END/';
@@ -2998,6 +2998,16 @@ REGEX;
 		$runs = [];
 		$current = [];
 		foreach ( $candidates as $candidate ) {
+			// An authored blank or punctuation-only paragraph is a fixed layout
+			// boundary. It cannot be merged into the surrounding prose.
+			if ( null !== self::fixed_paragraph_html( $candidate['html'] ) ) {
+				if ( $current ) {
+					$runs[] = $current;
+					$current = [];
+				}
+				$runs[] = [ $candidate ];
+				continue;
+			}
 			if ( [] !== $current && ! preg_match( '/^\s*$/u', substr( $payload, (int) $current[ count( $current ) - 1 ]['end'], (int) $candidate['start'] - (int) $current[ count( $current ) - 1 ]['end'] ) ) ) {
 				$runs[] = $current;
 				$current = [];
@@ -3022,6 +3032,7 @@ REGEX;
 				'id' => $id,
 				'start_token' => $start_token,
 				'stop_token' => $stop_token,
+				'fixed_html' => 1 === count( $run ) ? self::fixed_paragraph_html( $html ) : null,
 			] );
 		}
 
@@ -3128,6 +3139,22 @@ REGEX;
 		return true;
 	}
 
+	private static function paragraph_text_kind( string $inner ): string {
+		$plain = html_entity_decode( strip_tags( $inner ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		if ( '' === trim( $plain ) ) {
+			return 'empty';
+		}
+		return 1 === preg_match( '/^[\p{P}\p{Z}\s]+$/u', $plain ) ? 'punctuation' : 'text';
+	}
+
+	/** Recognize only a source-authored, attribute-free fixed paragraph. */
+	private static function fixed_paragraph_html( string $html ): ?string {
+		if ( ! preg_match( '~^\s*<p>(.*?)</p>\s*$~su', $html, $matches ) || 'text' === self::paragraph_text_kind( $matches[1] ) ) {
+			return null;
+		}
+		return trim( $html );
+	}
+
 	private static function contains_shortcode_markup( string $html ): bool {
 		if ( ! function_exists( 'shortcode_exists' ) ) {
 			return 1 === preg_match( '/\[[A-Za-z][A-Za-z0-9_-]*(?:\s[^\]]*)?\]/u', $html );
@@ -3161,7 +3188,7 @@ REGEX;
 			if ( is_wp_error( $region ) ) {
 				return $region;
 			}
-			$validation = self::validate_paragraph_run_html( (string) $region['html'] );
+			$validation = self::validate_paragraph_run_html( (string) $region['html'], $run['fixed_html'] ?? null );
 			if ( is_wp_error( $validation ) ) {
 				return $validation;
 			}
@@ -3175,7 +3202,7 @@ REGEX;
 			if ( is_wp_error( $region ) ) {
 				return $region;
 			}
-			$paragraphs = self::paragraph_run_paragraphs( (string) $region['html'] );
+			$paragraphs = self::paragraph_run_paragraphs( (string) $region['html'], $run['fixed_html'] ?? null );
 			if ( is_wp_error( $paragraphs ) ) {
 				return $paragraphs;
 			}
@@ -3208,7 +3235,7 @@ REGEX;
 		];
 	}
 
-	private static function validate_paragraph_run_html( string $html ) {
+	private static function validate_paragraph_run_html( string $html, ?string $fixed_html = null ) {
 		if ( preg_match( '~<!--\s*/?wp:|SWQSTRUCT|SWQPARARUN(?:START|STOP)~iu', $html ) ) {
 			return new WP_Error( 'swq_full_article_paragraph_run_forbidden_structure', 'A paragraph run contained Gutenberg or paragraph-run structure.' );
 		}
@@ -3218,7 +3245,7 @@ REGEX;
 				return new WP_Error( 'swq_full_article_paragraph_run_protected_region', 'A paragraph run contained a non-inline protected region.' );
 			}
 		}
-		$paragraphs = self::paragraph_run_paragraphs( $html );
+		$paragraphs = self::paragraph_run_paragraphs( $html, $fixed_html );
 		if ( is_wp_error( $paragraphs ) ) {
 			return $paragraphs;
 		}
@@ -3230,7 +3257,10 @@ REGEX;
 		return true;
 	}
 
-	private static function paragraph_run_paragraphs( string $html ) {
+	private static function paragraph_run_paragraphs( string $html, ?string $fixed_html = null ) {
+		if ( null !== $fixed_html ) {
+			return $html === $fixed_html ? [ $fixed_html ] : new WP_Error( 'swq_full_article_fixed_paragraph_drift', 'An authored fixed paragraph was changed or replaced.' );
+		}
 		if ( preg_match( '~<\/?(?:h[1-6]|ul|ol|li|figure|blockquote|table|pre|img)\b~iu', $html ) ) {
 			return new WP_Error( 'swq_full_article_paragraph_run_block_element', 'A paragraph run contained a forbidden block-level element.' );
 		}
@@ -3249,11 +3279,11 @@ REGEX;
 			if ( preg_match( '~<\/?p\b~iu', $inner ) ) {
 				return new WP_Error( 'swq_full_article_paragraph_run_nested_paragraph', 'A paragraph run contained a nested paragraph.' );
 			}
-			$plain = html_entity_decode( strip_tags( $inner ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-			if ( '' === trim( $plain ) ) {
+			$kind = self::paragraph_text_kind( $inner );
+			if ( 'empty' === $kind ) {
 				return new WP_Error( 'swq_full_article_paragraph_run_empty_paragraph', 'A paragraph run contained an empty paragraph.' );
 			}
-			if ( 1 === preg_match( '/^[\p{P}\p{Z}\s]+$/u', $plain ) ) {
+			if ( 'punctuation' === $kind ) {
 				return new WP_Error( 'swq_full_article_paragraph_run_punctuation_only', 'A paragraph run contained a punctuation-only paragraph.' );
 			}
 			$paragraphs[] = '<p>' . $inner . '</p>';
@@ -4656,6 +4686,21 @@ REGEX;
 			$in_paragraph_run = false;
 			foreach ( $nested_blocks as $block ) {
 				if ( 0 === $depth && self::is_safe_top_level_paragraph_block( $block ) ) {
+					$fixed = self::fixed_paragraph_html( (string) $block['innerHTML'] );
+					if ( null !== $fixed ) {
+						$items[] = [
+							'signature'        => '0:FIXED_PARAGRAPH:' . hash( 'sha256', $fixed ),
+							'depth'            => 0,
+							'block_name'       => 'core/paragraph',
+							'normalized'       => 'FIXED_PARAGRAPH',
+							'is_paragraph_run' => false,
+							'has_attributes'   => false,
+							'attributes'       => [],
+							'parent_name'      => null,
+						];
+						$in_paragraph_run = false;
+						continue;
+					}
 					if ( ! $in_paragraph_run ) {
 						$items[] = [
 							'signature'        => '0:PARAGRAPH_RUN',
@@ -4860,7 +4905,7 @@ SWQHTML 开头的占位符代表固定 HTML 元素，必须逐字符原样保留
 
 SWQSTRUCT 开头的占位符代表原始 Gutenberg 起始或结束区块注释，是不可移动的区块边界。必须保持完整 SWQSTRUCT 序列的数量、顺序和位置，不得交换相邻结构 Token、删除区块边界，或把一个结构区间中的内容移动到另一个结构区间。
 
-匹配的 SWQPARARUNSTART 与 SWQPARARUNSTOP 表示一个顶层、无 attributes 的连续普通 paragraph 区域。每个 START/STOP Token 必须逐字符原样保留一次，不得遗漏、重复、改名、移动、嵌套或交叉。该区域内必须输出一个或多个顶层且无 attributes 的 <p>...</p>；为自然目标语言表达可合并或拆分这些普通 paragraph。合并或拆分时必须保持句子及其标点完整，不得产生空 paragraph，也不得留下仅包含句号、逗号、冒号、分号、括号或其他标点符号的独立 paragraph；如果自然语言内容被合并到相邻 paragraph，对应标点也必须随内容保留在合适的 paragraph 中。不得在区域内输出 Gutenberg block comment、heading、list、image、quote、table、pre、code block 或其他 block-level 元素；不得把区域内容移到 START/STOP 之外，也不得把固定区块内容移入区域。
+匹配的 SWQPARARUNSTART 与 SWQPARARUNSTOP 表示一个顶层、无 attributes 的连续普通 paragraph 区域。每个 START/STOP Token 必须逐字符原样保留一次，不得遗漏、重复、改名、移动、嵌套或交叉。如果原文的整个 START/STOP 区域只有一个原本存在的空 paragraph 或仅包含标点、空白的独立 paragraph，该区域是固定排版边界，必须逐字符保留其中的原始 <p>...</p>，不得添加、删除、合并、拆分或改写。其他区域内必须输出一个或多个顶层且无 attributes 的 <p>...</p>；为自然目标语言表达可合并或拆分这些普通 paragraph。合并或拆分时必须保持句子及其标点完整，不得产生空 paragraph，也不得留下仅包含句号、逗号、冒号、分号、括号或其他标点符号的独立 paragraph；如果自然语言内容被合并到相邻 paragraph，对应标点也必须随内容保留在合适的 paragraph 中。不得在区域内输出 Gutenberg block comment、heading、list、image、quote、table、pre、code block 或其他 block-level 元素；不得把区域内容移到 START/STOP 之外，也不得把固定区块内容移入区域。
 
 匹配的 SWQPLAINSTART 与 SWQPLAINSTOP 之间的文本来自 Plaintext 或预格式化区块。每一对 START/STOP 是不可移动的区块级边界，必须完整、唯一、按编号顺序保留；不得把边界外的内容移入其中，也不得把区域内容移到边界外。默认翻译其中每个人类语言片段，包括作者编写的标签、注释、摘要、说明和描述，即使它们很短、单独占一行、看起来像终端输出，或与 URL、域名和标识符混合。允许翻译的自然语言可以按目标语言自然表达需要合并或拆分物理行，但区域不得为空或整体遗漏。保留机器值，但翻译其周围的人类语言说明。例如，翻译“中文站：”“英文站：”“选择 Browser”中的人类语言，并在保留域名的同时翻译“www.example.com：补丁正常输出”中的说明部分。只有当上下文明示某段原文措辞本身就是实际系统证据，修改它会造成事实错误时，才保留源语言；这项狭窄例外可用于确切界面标签、原始错误消息、原始日志或字面观测值。例如，周围正文说明“中文（中国）”是中文站实际显示的语言切换器标签时，应保留该文字。仅仅位于 Plaintext 区块、看起来像输出或只是短标签，都不足以保留源语言；无法确定自然语言片段用途时，应翻译。若 Plaintext 区域只包含 URL、域名、路径、命令、标识符、状态码或其他机器可读值，则仅将其用于理解上下文，内部文本必须逐字符原样复制且不得移动，并保持行序、行数、空行和缩进。无论区域是否允许翻译，URL、域名、路径、命令、参数、机器标识符、状态码和其他机器值都不得更改，也不得添加 Markdown 围栏或引号。
 
