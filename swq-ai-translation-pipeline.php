@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.9
+ * Version: 2026.12.20.10
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -45,6 +45,7 @@ final class SWQ_AI_Translation_Pipeline {
 	private static array $featured_media_errors = [];
 	private static array $featured_media_text = [];
 	private static string $queue_option = '';
+	private static ?array $history_receipts = null;
 	private static array $translation_context = [];
 	private static bool $native_meta_translation = false;
 
@@ -162,7 +163,7 @@ final class SWQ_AI_Translation_Pipeline {
 	 */
 	public static function guard_model_response( $response, array $parsed_args, string $url ) {
 		if ( self::OPENAI_CHAT_ENDPOINT === $url ) {
-			return self::guard_openai_response( $response, $parsed_args );
+			return self::record_history_response( $response, $parsed_args );
 		}
 		if ( ! is_array( $response )
 			|| ! self::is_zhipu_chat_endpoint( $url )
@@ -216,7 +217,52 @@ final class SWQ_AI_Translation_Pipeline {
 		return $response;
 	}
 
-	private static function guard_openai_response( $response, array $args ) {
+	/** Non-autoloaded durable receipts retain only response body/status, never authorization headers. */
+	private static function history_receipt_key( array $args ): string {
+		$scope = self::$history_receipts;
+		return 'swq_ml_history_api_' . hash( 'sha256', serialize( [ $scope['plan'], $scope['source_id'], $scope['target'], $args['body'] ?? '' ] ) );
+	}
+
+	private static function history_request_receipt( $preempt, array $args ) {
+		if ( ! self::$history_receipts || false !== $preempt ) { return $preempt; }
+		$key = self::history_receipt_key( $args );
+		$receipt = self::fresh_queue_job( $key );
+		if ( $receipt ) {
+			if ( 'received' !== $receipt['status'] ) { return new WP_Error( 'swq_history_api_unconfirmed', 'A prior identical request has no verified response; review its receipt before any replay.' ); }
+			$body = self::decode_request_body( $receipt['response']['body'] ?? '' );
+			if ( ! empty( self::$history_receipts['retry_confirmed'] ) && 429 === (int) ( $receipt['response']['response']['code'] ?? 0 ) && empty( $body['usage'] ) && empty( $body['choices'] ) && ! isset( $receipt['prior_rejection'] ) ) {
+				$receipt['prior_rejection'] = [ 'sent_at' => $receipt['sent_at'], 'received_at' => $receipt['received_at'], 'response' => $receipt['response'] ];
+				unset( $receipt['response'], $receipt['received_at'] );
+				$receipt['status'] = 'sent'; $receipt['sent_at'] = gmdate( 'c' );
+				update_option( $key, $receipt, false );
+				if ( self::fresh_queue_job( $key ) !== $receipt ) { return new WP_Error( 'swq_history_api_receipt_failed', 'Could not persist the bounded rate-limit retry.' ); }
+				self::trace_event( 'history_api_confirmed_rate_limit_retry', [ 'receipt' => $key ] );
+				return false;
+			}
+			self::trace_event( 'history_api_response_reused', [ 'receipt' => $key ] );
+			return self::guard_openai_response( $receipt['response'], $args, false );
+		}
+		$receipt = [ 'status' => 'sent', 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false, 'plan' => self::$history_receipts['plan'], 'post_id' => self::$history_receipts['source_id'], 'target' => self::$history_receipts['target'], 'sent_at' => gmdate( 'c' ) ];
+		if ( ! add_option( $key, $receipt, '', false ) || self::fresh_queue_job( $key ) !== $receipt ) { return new WP_Error( 'swq_history_api_receipt_failed', 'Could not persist the request receipt before model transport.' ); }
+		self::trace_event( 'history_api_request_sent', [ 'receipt' => $key, 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false ] );
+		return false;
+	}
+
+	private static function record_history_response( $response, array $args ) {
+		if ( self::$history_receipts && is_array( $response ) ) {
+			$key = self::history_receipt_key( $args );
+			$receipt = self::fresh_queue_job( $key );
+			if ( $receipt && 'sent' === $receipt['status'] ) {
+				$receipt['status'] = 'received'; $receipt['received_at'] = gmdate( 'c' );
+				$receipt['response'] = [ 'body' => (string) ( $response['body'] ?? '' ), 'response' => $response['response'] ?? [], 'headers' => [], 'cookies' => [], 'filename' => null ];
+				update_option( $key, $receipt, false );
+				if ( self::fresh_queue_job( $key ) !== $receipt ) { self::guard_openai_response( $response, $args ); return new WP_Error( 'swq_history_api_receipt_failed', 'The returned response could not be safely persisted.' ); }
+			}
+		}
+		return self::guard_openai_response( $response, $args );
+	}
+
+	private static function guard_openai_response( $response, array $args, bool $record_usage = true ) {
 		$request = self::decode_request_body( $args['body'] ?? '' );
 		if ( 'POST' !== strtoupper( (string) ( $args['method'] ?? 'GET' ) )
 			|| ! is_string( $request['model'] ?? null ) || ! self::is_openai_model( $request['model'] )
@@ -239,7 +285,7 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( self::OPENAI_MODEL !== ( $decoded['model'] ?? null ) ) {
 			return new WP_Error( 'swq_openai_response_model_mismatch', 'The response did not identify GPT-6.2 Sol as its model.' );
 		}
-		self::record_openai_usage( $decoded );
+		if ( $record_usage ) { self::record_openai_usage( $decoded ); }
 		$choice = $decoded['choices'][0];
 		$message = $choice['message'] ?? null;
 		$finish = $choice['finish_reason'] ?? null;
@@ -346,7 +392,7 @@ final class SWQ_AI_Translation_Pipeline {
 			self::$state['request_allowed'] = true;
 		}
 
-		return $preempt;
+		return $openai ? self::history_request_receipt( $preempt, $parsed_args ) : $preempt;
 	}
 
 
@@ -604,7 +650,7 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! empty( $input['background'] ) && SlyTranslate\TranslationQueue::is_available() ) {
 			return self::with_translation_model( $input, static function () use ( $ids, $to, $input, $summary ) {
 				$input['model_slug'] = self::$selected_model;
-				$input = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug' ] ) );
+				$input = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug', 'history_plan' ] ) );
 				$queued = SlyTranslate\TranslationQueue::enqueue_bulk( $ids, $to, $input );
 				return is_wp_error( $queued ) ? $queued : $summary + [ 'queued' => true, 'job_id' => $queued['job_id'] ];
 			} );
@@ -627,6 +673,13 @@ final class SWQ_AI_Translation_Pipeline {
 			'status' => $status, 'error' => $error ? $result->get_error_message() : null,
 			'edit_link' => $id ? (string) get_edit_post_link( $id, 'raw' ) : '',
 		];
+		if ( $id && self::$history_receipts ) {
+			$last = array_key_last( $summary['results'] );
+			$summary['results'][$last]['body_sha256'] = hash( 'sha256', (string) get_post_field( 'post_content', $id, 'raw' ) );
+			$summary['results'][$last]['title_sha256'] = hash( 'sha256', (string) get_post_field( 'post_title', $id, 'raw' ) );
+			$summary['results'][$last]['excerpt_sha256'] = hash( 'sha256', (string) get_post_field( 'post_excerpt', $id, 'raw' ) );
+			$summary['results'][$last]['featured_image_sync'] = $result['featured_image_sync'] ?? [];
+		}
 	}
 
 	private static function fresh_queue_job( string $key ): ?array {
@@ -688,6 +741,8 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 			wp_set_current_user( absint( $job['user_id'] ?? 0 ) );
 			$input = (array) $job['options'];
+			self::$history_receipts = class_exists( 'SWQ_Multilingual_Relations' ) ? SWQ_Multilingual_Relations::history_worker_scope( $job['target_language'], (string) $job_id, $post_id, (string) ( $input['history_plan'] ?? '' ) ) : null;
+			if ( self::$history_receipts && empty( self::$history_receipts['allowed'] ) ) { return; }
 			$input['post_id'] = $post_id;
 			$input['target_language'] = $job['target_language'];
 			self::$queue_option = $key;
@@ -721,9 +776,12 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 		} finally {
 			self::$queue_option = '';
+			$history = self::$history_receipts;
+			self::$history_receipts = null;
 			wp_set_current_user( $previous_user );
 			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
 		}
+		if ( $history && ! empty( $history['allowed'] ) ) { SWQ_Multilingual_Relations::history_tick( $history['target'] ); }
 	}
 
 	public static function handle_single_translate(): void {
@@ -2178,31 +2236,15 @@ final class SWQ_AI_Translation_Pipeline {
 		);
 
 		if ( ! hash_equals( $expected_hash, $before_hash ) ) {
-			$updated = $wpdb->update(
-				$wpdb->posts,
-				[ 'post_content' => $validated_content ],
-				[ 'ID' => $translated_post_id ],
-				[ '%s' ],
-				[ '%d' ]
-			);
-
-			if ( false === $updated ) {
-				self::trace_event(
-					'exact_content_persist_failed',
-					[
-						'translated_post_id' => $translated_post_id,
-						'database_error'     => (string) $wpdb->last_error,
-					]
-				);
-
-				return new WP_Error(
-					'swq_full_article_exact_persist_database_failed',
-					'Could not persist the validated translated content exactly.',
-					[
-						'translated_post_id' => $translated_post_id,
-						'database_error'     => (string) $wpdb->last_error,
-					]
-				);
+			$preserve = static function ( $data, $postarr ) use ( $translated_post_id, $validated_content ) {
+				if ( (int) ( $postarr['ID'] ?? 0 ) === $translated_post_id ) { $data['post_content'] = wp_slash( $validated_content ); }
+				return $data;
+			};
+			add_filter( 'wp_insert_post_data', $preserve, PHP_INT_MAX, 2 );
+			try { $updated = wp_update_post( wp_slash( [ 'ID' => $translated_post_id, 'post_content' => $validated_content ] ), true ); }
+			finally { remove_filter( 'wp_insert_post_data', $preserve, PHP_INT_MAX ); }
+			if ( is_wp_error( $updated ) || ! $updated ) {
+				return new WP_Error( 'swq_full_article_exact_persist_database_failed', 'Could not persist the validated translated content using the native WordPress save.' );
 			}
 		}
 

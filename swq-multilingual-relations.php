@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.10
+ * Version: 2026.12.20.11
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -774,7 +774,7 @@ final class SWQ_Multilingual_Relations {
 			$pending[] = (int) $id;
 		}
 		$job = self::history_job_status( $target );
-		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ) - $generated_sources - $blocked_sources, 'excluded_generated_sources' => $generated_sources, 'excluded_blocked_sources' => $blocked_sources, 'completed' => $complete, 'existing_unpublished' => $unpublished, 'pending_count' => count( $pending ), 'post_ids' => array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies, 'last_job' => $job ];
+		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ) - $generated_sources - $blocked_sources, 'excluded_generated_sources' => $generated_sources, 'excluded_blocked_sources' => $blocked_sources, 'completed' => $complete, 'existing_unpublished' => $unpublished, 'pending_count' => count( $pending ), 'post_ids' => 0 === $limit ? $pending : array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies, 'last_job' => $job ];
 		$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
 		return $plan;
 	}
@@ -791,10 +791,12 @@ final class SWQ_Multilingual_Relations {
 		return array_intersect_key( $job, array_flip( [ 'job_id', 'status', 'total', 'processed', 'succeeded', 'failed', 'skipped' ] ) );
 	}
 
-	public static function history_enqueue( string $target, int $limit, string $approved_plan, bool $retry_failed = false ) {
-		return self::locked( static function () use ( $target, $limit, $approved_plan, $retry_failed ) {
+	public static function history_enqueue( string $target, int $limit, string $approved_plan, bool $retry_failed = false, string $history_plan = '' ) {
+		return self::locked( static function () use ( $target, $limit, $approved_plan, $retry_failed, $history_plan ) {
 			$plan = self::history_preview( $target, $limit );
 			if ( is_wp_error( $plan ) ) { return $plan; }
+			$active_run = self::option( 'swq_ml_history_run_' . $target, [] );
+			if ( ( $active_run && 'completed' !== $active_run['status'] && $history_plan !== $active_run['plan'] ) || $limit < 1 ) { return new WP_Error( 'swq_history_coordinator_active', 'Use the active history coordinator rather than a second queue.' ); }
 			if ( ! hash_equals( $plan['id'], $approved_plan ) || ! $plan['post_ids'] || 'wp_cron' !== SlyTranslate\TranslationQueue::get_transport() ) { return new WP_Error( 'swq_history_plan_invalid', 'An approved current plan, eligible posts and the serialized WP-Cron transport are required.' ); }
 			$job = $plan['last_job'];
 			if ( $job && ! in_array( $job['status'], [ 'completed', 'cancelled' ], true ) ) { return new WP_Error( 'swq_history_active_job', 'The previous history queue remains active or needs recovery.' ); }
@@ -808,12 +810,241 @@ final class SWQ_Multilingual_Relations {
 					if ( $scheduled && $scheduled['target_language'] === $target && ! in_array( $scheduled['status'], [ 'completed', 'cancelled' ], true ) ) { return new WP_Error( 'swq_history_active_job', 'A native translation queue for this target is already scheduled.' ); }
 				}
 			}
-			$result = SWQ_AI_Translation_Pipeline::translate_bulk( [ 'post_ids' => $plan['post_ids'], 'source_language' => $plan['source'], 'target_language' => $target, 'background' => true, 'model_slug' => 'gpt-6.2-sol' ] );
+			$result = SWQ_AI_Translation_Pipeline::translate_bulk( [ 'post_ids' => $plan['post_ids'], 'source_language' => $plan['source'], 'target_language' => $target, 'background' => true, 'model_slug' => 'gpt-6.2-sol', 'history_plan' => $history_plan ] );
 			if ( is_wp_error( $result ) ) { return $result; }
 			if ( empty( $result['queued'] ) || empty( $result['job_id'] ) ) { return new WP_Error( 'swq_history_queue_missing', 'Native background queue did not confirm the job.' ); }
 			if ( ! self::put_option( 'swq_ml_history_job_' . $target, $result['job_id'] ) ) { return new WP_Error( 'swq_history_job_record_failed', 'Native queue was created; retain the job ID before resuming.', [ 'job_id' => $result['job_id'] ] ); }
 			return $plan + [ 'queue' => $result ];
 		} );
+	}
+
+	/** A fixed, ordered production scope; the existing native queue receives one item at a time. */
+	public static function history_run_status( string $target ): array {
+		$run = self::option( 'swq_ml_history_run_' . $target, [] );
+		if ( ! $run ) { return [ 'status' => 'not_started', 'target' => $target ]; }
+		$run['total'] = count( $run['ids'] );
+		$run['next_source'] = $run['ids'][ $run['cursor'] ] ?? null;
+		$run['remaining'] = $run['total'] - $run['cursor'];
+		$run['completed'] = count( $run['published'] );
+		$run['native_job'] = self::history_job_status( $target );
+		unset( $run['ids'], $run['published'] );
+		return $run;
+	}
+
+	public static function history_run_start( string $target, string $approved_plan ) {
+		return self::locked( static function () use ( $target, $approved_plan ) {
+			$plan = self::history_preview( $target, 0 );
+			if ( is_wp_error( $plan ) ) { return $plan; }
+			$key = 'swq_ml_history_run_' . $target;
+			if ( ! current_user_can( 'publish_posts' ) || ! hash_equals( $plan['id'], $approved_plan ) || $plan['anomalies'] || $plan['existing_unpublished'] || ! $plan['post_ids'] || self::option( $key ) || $plan['last_job'] ) {
+				return new WP_Error( 'swq_history_start_invalid', 'A current clean full preview, publishing capability and no prior run are required.' );
+			}
+			$run = [ 'target' => $target, 'status' => 'running', 'plan' => $approved_plan, 'ids' => $plan['post_ids'], 'initial_completed' => $plan['completed'], 'cursor' => 0, 'published' => [], 'reused' => [], 'job_id' => '', 'actor' => get_current_user_id(), 'started_at' => gmdate( 'c' ), 'error' => null ];
+			if ( ! self::put_option( $key, $run ) ) { return new WP_Error( 'swq_history_run_save', 'Could not persist the history scope.' ); }
+			if ( ! self::schedule_history_run( $target ) ) { return self::history_block( $key, $run, 'history_schedule_failed' ); }
+			self::history_tick( $target );
+			return self::history_run_status( $target );
+		} );
+	}
+
+	private static function schedule_history_run( string $target ): bool {
+		return (bool) wp_next_scheduled( 'swq_ml_history_tick', [ $target ] ) || true === wp_schedule_event( time() + 60, 'swq_ml_history_five_minutes', 'swq_ml_history_tick', [ $target ], true );
+	}
+
+	private static function history_block( string $key, array $run, string $code ): WP_Error {
+		$run['status'] = 'blocked';
+		$run['error'] = [ 'code' => $code, 'source_id' => $run['ids'][ $run['cursor'] ] ?? null, 'time' => gmdate( 'c' ) ];
+		self::put_option( $key, $run );
+		return new WP_Error( $code, 'History run stopped at its current source; inspect the durable native job and request receipts.' );
+	}
+
+	public static function history_run_control( string $target, string $action ) {
+		return self::locked( static function () use ( $target, $action ) {
+			$key = 'swq_ml_history_run_' . $target;
+			$run = self::option( $key, [] );
+			if ( ! current_user_can( 'publish_posts' ) || ! $run || ! in_array( $action, [ 'pause', 'resume' ], true ) || 'completed' === $run['status'] ) { return new WP_Error( 'swq_history_control_invalid', 'No controllable history run.' ); }
+			if ( 'pause' === $action ) {
+				$run['status'] = 'paused';
+			} else {
+				if ( 'blocked' === $run['status'] && $run['job_id'] ) {
+					$job = self::history_native_job( $run['job_id'] );
+					if ( $job && 'completed' === $job['status'] && $job['failed'] ) {
+						$id = $run['ids'][ $run['cursor'] ];
+						if ( pll_get_post( $id, $target ) ) { return new WP_Error( 'swq_history_partial_target', 'A failed job has a target object; inspect it before resuming.' ); }
+						$run['job_id'] = '';
+						$run['retry_failed'] = true;
+						$run['retry_source_id'] = $id;
+					}
+				}
+				$run['status'] = 'running';
+				$run['error'] = null;
+			}
+			if ( ! self::put_option( $key, $run ) ) { return new WP_Error( 'swq_history_run_save', 'Could not persist the history control.' ); }
+			if ( 'resume' === $action ) {
+				if ( ! self::schedule_history_run( $target ) ) { return self::history_block( $key, $run, 'history_schedule_failed' ); }
+				self::history_tick( $target );
+			}
+			return self::history_run_status( $target );
+		} );
+	}
+
+	private static function history_native_job( string $job_id ): ?array {
+		self::option( 'slytranslate_queue_job_' . $job_id );
+		return SlyTranslate\TranslationQueue::get_job_status( $job_id );
+	}
+
+	private static function history_source_identity( WP_Post $source ): string {
+		return hash( 'sha256', serialize( [ $source->ID, $source->post_status, $source->post_title, $source->post_excerpt, $source->post_content, $source->post_date, $source->post_date_gmt ] ) );
+	}
+
+	/** The native worker may be delivered by cron again; only this run's current job may proceed. */
+	public static function history_worker_scope( string $target, string $job_id, int $source_id, string $plan ): ?array {
+		$run = self::option( 'swq_ml_history_run_' . $target, [] );
+		if ( '' === $plan ) { return null; }
+		if ( ! $run || $plan !== $run['plan'] ) { return [ 'allowed' => false ]; }
+		if ( '' === $run['job_id'] && 'running' === $run['status'] && $source_id === ( $run['ids'][ $run['cursor'] ] ?? null ) && ! empty( $run['source_hash'] ) ) {
+			// Recover a native enqueue that committed just before the coordinator's job pointer.
+			self::locked( static function () use ( $target, $source_id, $job_id, $plan ) {
+				$key = 'swq_ml_history_run_' . $target; $fresh = self::option( $key, [] );
+				if ( $fresh && '' === $fresh['job_id'] && 'running' === $fresh['status'] && $plan === $fresh['plan'] && $source_id === ( $fresh['ids'][ $fresh['cursor'] ] ?? null ) ) {
+					$fresh['job_id'] = $job_id;
+					self::put_option( $key, $fresh );
+					self::put_option( 'swq_ml_history_job_' . $target, $job_id );
+				}
+			} );
+			$run = self::option( 'swq_ml_history_run_' . $target, [] );
+		}
+		if ( $job_id !== $run['job_id'] ) { return [ 'allowed' => false ]; }
+		$source = get_post( $source_id );
+		$allowed = 'running' === $run['status'] && $source_id === ( $run['ids'][ $run['cursor'] ] ?? null ) && $source instanceof WP_Post && hash_equals( $run['source_hash'], self::history_source_identity( $source ) );
+		return [ 'allowed' => $allowed, 'source_id' => $source_id, 'target' => $target, 'plan' => $run['plan'], 'retry_confirmed' => $source_id === ( $run['retry_source_id'] ?? 0 ) ];
+	}
+
+	/** Run under the existing external CLI Cron and the existing native queue, never inside a frontend request. */
+	public static function history_tick( string $target ): void {
+		if ( PHP_SAPI !== 'cli' ) { return; }
+		self::locked( static function () use ( $target ) {
+			$key = 'swq_ml_history_run_' . $target;
+			$run = self::option( $key, [] );
+			if ( ! $run || 'running' !== $run['status'] ) { return; }
+			$previous_user = get_current_user_id();
+			wp_set_current_user( $run['actor'] );
+			try {
+				if ( ! current_user_can( 'publish_posts' ) ) { self::history_block( $key, $run, 'history_actor_forbidden' ); return; }
+				if ( $run['job_id'] ) {
+					$job = self::history_native_job( $run['job_id'] );
+					$id = $run['ids'][ $run['cursor'] ];
+					if ( ! $job || 'cancelled' === $job['status'] ) { self::history_block( $key, $run, 'history_job_missing_or_cancelled' ); return; }
+					if ( 'completed' !== $job['status'] ) {
+						$source = get_post( $id );
+						if ( ! $source instanceof WP_Post || ! hash_equals( $run['source_hash'], self::history_source_identity( $source ) ) ) { self::history_block( $key, $run, 'history_source_changed' ); return; }
+						$args = [ $run['job_id'], $id ];
+						if ( ! wp_next_scheduled( SlyTranslate\TranslationQueue::WORKER_HOOK, $args ) && true !== wp_schedule_single_event( time(), SlyTranslate\TranslationQueue::WORKER_HOOK, $args, true ) ) { self::history_block( $key, $run, 'history_worker_reschedule_failed' ); }
+						return;
+					}
+					if ( 1 !== $job['succeeded'] || ! empty( $job['failed'] ) || ! empty( $job['skipped'] ) ) { self::history_block( $key, $run, 'history_native_item_failed' ); return; }
+					$receipt = $job['results'][0] ?? [];
+					$published = self::history_publish( $run, $id, $receipt );
+					if ( is_wp_error( $published ) ) { self::history_block( $key, $run, $published->get_error_code() ); return; }
+					$run['published'][$id] = $published;
+					$run['last_published'] = $published;
+					++$run['cursor'];
+					$run['job_id'] = '';
+					unset( $run['retry_source_id'] );
+					if ( ! self::put_option( $key, $run ) ) { self::history_block( $key, $run, 'history_progress_save' ); return; }
+				}
+				while ( isset( $run['ids'][ $run['cursor'] ] ) ) {
+					$id = $run['ids'][ $run['cursor'] ];
+					$source = get_post( $id );
+					if ( ! $source instanceof WP_Post || 'publish' !== $source->post_status || 'post' !== $source->post_type || '' !== $source->post_password || self::language( 'post', $id ) !== self::CANONICAL_TAG_LANGUAGE || ( function_exists( 'swq_blocked_posts_404_is_blocked' ) && swq_blocked_posts_404_is_blocked( $id ) ) ) { self::history_block( $key, $run, 'history_source_changed' ); return; }
+					$group = self::group( 'post', $id );
+					if ( is_wp_error( $group ) ) { self::history_block( $key, $run, $group->get_error_code() ); return; }
+					if ( isset( $group[$target] ) ) {
+						$existing = get_post( $group[$target] );
+						if ( ! $existing instanceof WP_Post || 'publish' !== $existing->post_status || ( '' !== trim( $source->post_content ) && '' === trim( $existing->post_content ) ) ) { self::history_block( $key, $run, 'history_existing_target_requires_review' ); return; }
+						$run['reused'][$id] = $existing->ID;
+						++$run['cursor'];
+						if ( ! self::put_option( $key, $run ) ) { self::history_block( $key, $run, 'history_progress_save' ); return; }
+						continue;
+					}
+					$preview = self::history_preview( $target, 1 );
+					if ( is_wp_error( $preview ) || [ $id ] !== $preview['post_ids'] ) { self::history_block( $key, $run, 'history_order_changed' ); return; }
+					$run['source_hash'] = self::history_source_identity( $source );
+					$run['source_group'] = $group;
+					if ( ! self::put_option( $key, $run ) ) { self::history_block( $key, $run, 'history_progress_save' ); return; }
+					$queued = self::history_enqueue( $target, 1, $preview['id'], ! empty( $run['retry_failed'] ), $run['plan'] );
+					if ( is_wp_error( $queued ) ) { self::history_block( $key, $run, $queued->get_error_code() ); return; }
+					$run['job_id'] = $queued['queue']['job_id'];
+					unset( $run['retry_failed'] );
+					if ( ! self::put_option( $key, $run ) ) { self::history_block( $key, $run, 'history_job_save' ); }
+					return;
+				}
+				$run['status'] = 'completed';
+				$run['completed_at'] = gmdate( 'c' );
+				if ( self::put_option( $key, $run ) ) { wp_clear_scheduled_hook( 'swq_ml_history_tick', [ $target ] ); }
+			} catch ( Throwable $e ) {
+				self::history_block( $key, $run, 'history_unexpected_exception' );
+			} finally {
+				wp_set_current_user( $previous_user );
+			}
+		} );
+	}
+
+	private static function history_publish( array $run, int $id, array $receipt ) {
+		$target = $run['target'];
+		$target_id = (int) ( $receipt['translated_post_id'] ?? 0 );
+		$source = get_post( $id ); $post = get_post( $target_id );
+		$group = self::group( 'post', $id );
+		if ( ! $source instanceof WP_Post || ! $post instanceof WP_Post || ! hash_equals( $run['source_hash'], self::history_source_identity( $source ) ) || is_wp_error( $group ) || ( $group[$target] ?? 0 ) !== $target_id || array_diff_assoc( $run['source_group'], $group ) || ! in_array( $post->post_status, [ 'draft', 'publish' ], true ) || ! current_user_can( 'edit_post', $target_id ) || 'sync_warning' === ( $receipt['featured_image_sync']['status'] ?? '' ) || ! hash_equals( (string) ( $receipt['body_sha256'] ?? '' ), hash( 'sha256', $post->post_content ) ) || ! hash_equals( (string) ( $receipt['title_sha256'] ?? '' ), hash( 'sha256', $post->post_title ) ) || ! hash_equals( (string) ( $receipt['excerpt_sha256'] ?? '' ), hash( 'sha256', $post->post_excerpt ) ) || $source->post_date !== $post->post_date || $source->post_date_gmt !== $post->post_date_gmt ) { return new WP_Error( 'history_publish_identity', 'Draft identity, source state, dates, media or language group failed verification.' ); }
+		foreach ( [ 'category', 'post_tag', 'series' ] as $tax ) {
+			if ( ! taxonomy_exists( $tax ) ) { continue; }
+			$source_terms = wp_get_object_terms( $id, $tax, [ 'fields' => 'ids', 'lang' => '' ] );
+			$actual = wp_get_object_terms( $target_id, $tax, [ 'fields' => 'ids', 'lang' => '' ] );
+			if ( is_wp_error( $source_terms ) || is_wp_error( $actual ) ) { return new WP_Error( 'history_taxonomy_read', 'Could not verify article taxonomy.' ); }
+			$expected = array_map( static fn( $term ) => (int) pll_get_term( self::canonical_term( $term ), $target ), $source_terms );
+			if ( in_array( 0, $expected, true ) || array_diff( $expected, $actual ) || array_diff( $actual, $expected ) ) { return new WP_Error( 'history_taxonomy_mapping', 'Target article terms differ from the source language mapping.' ); }
+		}
+		$primary = (int) get_post_meta( $id, '_yoast_wpseo_primary_category', true );
+		if ( $primary && (int) pll_get_term( $primary, $target ) !== (int) get_post_meta( $target_id, '_yoast_wpseo_primary_category', true ) ) { return new WP_Error( 'history_primary_mapping', 'Target primary category was not mapped.' ); }
+		$thumb = get_post_thumbnail_id( $id );
+		if ( $thumb && ( ! pll_get_post( $thumb, $target ) || (int) pll_get_post( $thumb, $target ) !== (int) get_post_thumbnail_id( $target_id ) ) ) { return new WP_Error( 'history_media_mapping', 'Target featured media was not mapped.' ); }
+		if ( 'draft' === $post->post_status ) {
+			$preserve = static function ( $data, $postarr ) use ( $post ) {
+				if ( (int) ( $postarr['ID'] ?? 0 ) === $post->ID ) { foreach ( [ 'post_title', 'post_excerpt', 'post_content' ] as $field ) { $data[$field] = wp_slash( $post->$field ); } }
+				return $data;
+			};
+			add_filter( 'wp_insert_post_data', $preserve, PHP_INT_MAX, 2 );
+			try { $saved = wp_update_post( [ 'ID' => $target_id, 'post_status' => 'publish', 'post_date' => $source->post_date, 'post_date_gmt' => $source->post_date_gmt, 'edit_date' => true ], true ); }
+			finally { remove_filter( 'wp_insert_post_data', $preserve, PHP_INT_MAX ); }
+			if ( is_wp_error( $saved ) || ! $saved ) { return new WP_Error( 'history_publish_failed', 'Native publication failed.' ); }
+		}
+		clean_post_cache( $target_id ); $final = get_post( $target_id );
+		if ( ! $final instanceof WP_Post || 'publish' !== $final->post_status || $post->post_content !== $final->post_content || $post->post_title !== $final->post_title || $post->post_excerpt !== $final->post_excerpt || $source->post_date !== $final->post_date || $source->post_date_gmt !== $final->post_date_gmt || $group !== self::group( 'post', $id ) ) { return new WP_Error( 'history_publish_verification', 'Published article changed unexpectedly; review before proceeding.' ); }
+		$series_parts = [];
+		$series_ids = wp_get_object_terms( $id, 'series', [ 'fields' => 'ids', 'lang' => '' ] );
+		if ( is_wp_error( $series_ids ) ) { return $series_ids; }
+		foreach ( $series_ids as $series_id ) {
+			$preview = self::series_order( (int) $series_id, $target );
+			if ( is_wp_error( $preview ) ) { return $preview; }
+			$ordered = self::series_order( (int) $series_id, $target, $preview['id'] );
+			if ( is_wp_error( $ordered ) ) { return $ordered; }
+			$series_parts[$series_id] = array_search( $target_id, $ordered['expected'], true ) + 1;
+		}
+		// Complete the existing deferred cache invalidation before the live HTTP check.
+		if ( function_exists( 'polylang_w3tc_cache_compat_multilingual_invalidation' ) ) { polylang_w3tc_cache_compat_multilingual_invalidation(); }
+		if ( function_exists( 'polylang_w3tc_cache_compat_deferred_configuration_groups' ) ) { polylang_w3tc_cache_compat_deferred_configuration_groups(); }
+		$url = get_permalink( $target_id );
+		if ( ! is_string( $url ) || wp_parse_url( $url, PHP_URL_HOST ) !== wp_parse_url( pll_home_url( $target ), PHP_URL_HOST ) ) { return new WP_Error( 'history_permalink', 'Published permalink is not on the target language domain.' ); }
+		// A published post may be resumed after an interrupted public verification without regenerating it.
+		$response = wp_remote_get( $url, [ 'timeout' => 20, 'redirection' => 0, 'limit_response_size' => 262144 ] );
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return new WP_Error( 'history_public_http', 'Public verification did not return HTTP 200.' ); }
+		$tags = new WP_HTML_Tag_Processor( wp_remote_retrieve_body( $response ) );
+		$canonical = '';
+		while ( $tags->next_tag( [ 'tag_name' => 'LINK' ] ) ) {
+			if ( 'canonical' === $tags->get_attribute( 'rel' ) ) { $canonical = (string) $tags->get_attribute( 'href' ); break; }
+		}
+		if ( $canonical !== $url ) { return new WP_Error( 'history_public_canonical', 'Public canonical URL differs from the published permalink.' ); }
+		return [ 'source_id' => $id, 'target_id' => $target_id, 'url' => $url, 'date' => $final->post_date, 'date_gmt' => $final->post_date_gmt, 'body_sha256' => hash( 'sha256', $final->post_content ), 'series_parts' => $series_parts, 'verified_at' => gmdate( 'c' ) ];
 	}
 
 	/** A preview is based only on a confirmed exact target-language name collision. */
@@ -1455,6 +1686,9 @@ add_filter( 'rest_endpoints', static function ( array $endpoints ): array {
 }, 20 );
 
 
+add_filter( 'cron_schedules', static function ( $schedules ) { $schedules['swq_ml_history_five_minutes'] = [ 'interval' => 300, 'display' => 'SWQ history coordinator' ]; return $schedules; } );
+add_action( 'swq_ml_history_tick', [ SWQ_Multilingual_Relations::class, 'history_tick' ], 10, 1 );
+
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
 	WP_CLI::add_command( 'swq multilingual history', static function ( $args, $options ) {
 		$plan = SWQ_Multilingual_Relations::history_preview( $options['target'] ?? '', (int) ( $options['limit'] ?? 50 ) );
@@ -1465,6 +1699,15 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 			$plan = $result;
 		}
 		WP_CLI::line( wp_json_encode( $plan, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
+	} );
+	WP_CLI::add_command( 'swq multilingual history-run', static function ( $args, $options ) {
+		$target = sanitize_key( $options['target'] ?? '' );
+		$action = $args[0] ?? 'status';
+		if ( 'start' === $action ) { $result = SWQ_Multilingual_Relations::history_run_start( $target, $options['plan'] ?? '' ); }
+		elseif ( 'status' === $action ) { $result = SWQ_Multilingual_Relations::history_run_status( $target ); }
+		else { $result = SWQ_Multilingual_Relations::history_run_control( $target, $action ); }
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
 	} );
 	WP_CLI::add_command( 'swq multilingual series-order', static function ( $args, $options ) {
 		if ( count( $args ) !== 1 || empty( $options['target'] ) ) {
