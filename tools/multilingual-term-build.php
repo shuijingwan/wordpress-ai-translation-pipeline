@@ -226,9 +226,11 @@ final class SWQ_Term_Build_Command {
 			$this->event( [ 'event' => 'merge_resumed', 'plan' => $result ] );
 		}
 		$block_model = static fn() => new WP_Error( 'unprepared_taxonomy_field', 'This apply phase may only consume already verified translations.' );
+		$block_http = static fn() => new WP_Error( 'prepared_term_apply_no_http', 'Prepared terminology apply does not generate translations or call external services.' );
 		$merge_prepare = function ( $plan ) { $this->event( [ 'event' => 'merge_prepared', 'plan' => $plan ] ); };
 		$merge_complete = function ( $plan ) { $this->event( [ 'event' => 'merge_completed', 'plan' => $plan ] ); };
 		add_filter( 'swq_ml_term_translation', $block_model, PHP_INT_MAX );
+		add_filter( 'pre_http_request', $block_http, PHP_INT_MAX );
 		add_action( 'swq_multilingual_tag_merge_prepared', $merge_prepare );
 		add_action( 'swq_multilingual_tag_merge_completed', $merge_complete );
 		$processed = 0;
@@ -249,6 +251,7 @@ final class SWQ_Term_Build_Command {
 			}
 		} finally {
 			remove_filter( 'swq_ml_term_translation', $block_model, PHP_INT_MAX );
+			remove_filter( 'pre_http_request', $block_http, PHP_INT_MAX );
 			remove_action( 'swq_multilingual_tag_merge_prepared', $merge_prepare );
 			remove_action( 'swq_multilingual_tag_merge_completed', $merge_complete );
 		}
