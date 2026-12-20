@@ -19,3 +19,5 @@
 术语真实生成期间实证 SlyTranslate 原生低信息检测把无空格文字的连续 Unicode 字母误视为单个词。生产已有 ICU，P5 仅在原生 `invalid_translation_low_information` 且输出为无空格自然文字时，使用目标语言 ICU 的真实词边界制作校验副本，重新执行原生全部规则，实际译文不插任何空格。`tests/p5-field-segmentation-integration.php` 在启用本地同类 PHP intl 的真实 WordPress/SlyTranslate 环境中验证中日两种书写系统，真实低信息及 URL 漂移仍拒绝。P1 最终 142 项集成检查、177 个模拟 Sol 请求通过。P5 原生 WP-Cron 历史队列、系列、术语恢复和缓存回归另有独立证据。
 
 独立恢复 P3 审核备份的新本地库验证三篇正式原始 Gutenberg 使用 `prepare_client_translation` / `apply_client_translation` 保存流程、原生媒体附件创建和全部批准媒体文本、先草稿后公开、实际中文日期继承及源系列相对顺序。9448、13834、16915 实际公开正文 SHA-256 分别为 `a1ee2933c4f7502177672f6a3e4e65c992313ffe22f03ed773c809e3704ea2b1`、`ba487c4f2cd2ba4b70bea981de08ab73cf6be7376439d6665c5cefb363a4bc27`、`6143ff02a6738a7551dee9ddc640e5d30e362201f9d60669d34d06aff9006731`。全部零模型请求。P5 亦对正式 WPCode 保存接口、条件状态和原生 Polylang 公共模板标记进行隔离验证；实际生产公开 FSE 源内容经真实 WordPress 解析/序列化检验全部 12 类文本标记均存在。术语已生成译名的应用阶段显式禁止外部 HTTP，避免任何不可预期的额外付费或网络操作。
+
+P5 实际自定义代码审计还确认站点原有 `swq_blocked_posts_404_is_blocked()` 公开访问策略（文章仍为 publish 但返回真实 HTTP 404）。历史顺序预览现复用该已有策略，并排除密码保护文章。真实 WP-Cron 回归再次验证先后顺序、明确公开范围、失败及恢复规则。该维护入口不启动 P5 历史翻译。

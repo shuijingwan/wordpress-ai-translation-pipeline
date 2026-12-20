@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.6
+ * Version: 2026.12.20.7
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -718,13 +718,19 @@ final class SWQ_Multilingual_Relations {
 		if ( $target === $source || ! in_array( $target, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) {
 			return new WP_Error( 'swq_history_language', 'Specify a registered target language other than the canonical original.' );
 		}
-		$ids = get_posts( [ 'post_type' => 'post', 'post_status' => 'publish', 'lang' => $source, 'posts_per_page' => -1, 'fields' => 'ids', 'orderby' => [ 'date' => 'ASC', 'ID' => 'ASC' ], 'update_post_meta_cache' => false, 'update_post_term_cache' => false ] );
+		$ids = get_posts( [ 'post_type' => 'post', 'post_status' => 'publish', 'has_password' => false, 'lang' => $source, 'posts_per_page' => -1, 'fields' => 'ids', 'orderby' => [ 'date' => 'ASC', 'ID' => 'ASC' ], 'update_post_meta_cache' => false, 'update_post_term_cache' => false ] );
 		$pending = [];
 		$anomalies = [];
 		$complete = 0;
 		$unpublished = [];
 		$generated_sources = 0;
+		$blocked_sources = 0;
 		foreach ( $ids as $id ) {
+			// The site maintains an explicit public-access policy for some published originals.
+			if ( function_exists( 'swq_blocked_posts_404_is_blocked' ) && swq_blocked_posts_404_is_blocked( $id ) ) {
+				++$blocked_sources;
+				continue;
+			}
 			if ( get_post_meta( $id, '_slytranslate_generated', true ) ) {
 				++$generated_sources;
 				continue;
@@ -746,7 +752,7 @@ final class SWQ_Multilingual_Relations {
 			$pending[] = (int) $id;
 		}
 		$job = self::history_job_status( $target );
-		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ) - $generated_sources, 'excluded_generated_sources' => $generated_sources, 'completed' => $complete, 'existing_unpublished' => $unpublished, 'pending_count' => count( $pending ), 'post_ids' => array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies, 'last_job' => $job ];
+		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ) - $generated_sources - $blocked_sources, 'excluded_generated_sources' => $generated_sources, 'excluded_blocked_sources' => $blocked_sources, 'completed' => $complete, 'existing_unpublished' => $unpublished, 'pending_count' => count( $pending ), 'post_ids' => array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies, 'last_job' => $job ];
 		$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
 		return $plan;
 	}
