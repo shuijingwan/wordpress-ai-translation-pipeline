@@ -1,0 +1,1103 @@
+<?php
+/**
+ * Plugin Name: SWQ Multilingual Relations
+ * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
+ * Version: 2026.12.20.1
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+final class SWQ_Multilingual_Relations {
+	private const CANONICAL_TAG_LANGUAGE = 'zh';
+	private const PENDING = 'swq_ml_pending_tag_merge';
+	private const ALIASES = 'swq_ml_tag_aliases';
+	private const REDIRECTS = 'swq_ml_tag_redirects';
+	private static bool $locked = false;
+
+	/** Serialize our mutation paths across requests and hosts on this database. */
+	public static function locked( callable $callback ) {
+		global $wpdb;
+		if ( self::$locked ) {
+			return $callback();
+		}
+		$lock = 'swq_ml_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix ), 0, 48 );
+		if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $lock ) ) ) {
+			return new WP_Error( 'swq_ml_busy', 'The multilingual mutation lock is unavailable; retry later.' );
+		}
+		self::$locked = true;
+		add_filter( 'get_terms_args', [ self::class, 'uncached_terms' ], PHP_INT_MAX );
+		try {
+			return $callback();
+		} finally {
+			remove_filter( 'get_terms_args', [ self::class, 'uncached_terms' ], PHP_INT_MAX );
+			self::$locked = false;
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
+	}
+
+	public static function uncached_terms( array $args ): array {
+		$args['cache_results'] = false;
+		return $args;
+	}
+
+	/** Polylang's private CRUD fallback copies an untranslated name in set_object_terms. */
+	public static function prevent_untranslated_copy( $term, string $taxonomy ) {
+		if ( self::$locked && doing_action( 'set_object_terms' ) && function_exists( 'pll_is_translated_taxonomy' ) && pll_is_translated_taxonomy( $taxonomy ) ) {
+			return new WP_Error( 'swq_ml_untranslated_copy_blocked', 'Resolve the formal translation before assigning a translated taxonomy term.' );
+		}
+		return $term;
+	}
+
+	private static function model( string $kind ) {
+		return function_exists( 'PLL' ) ? ( PLL()->model->$kind ?? null ) : null;
+	}
+
+	/** Read the relationship from the database; refresh only its local cache keys. */
+	private static function relationship( int $id, string $taxonomy ) {
+		global $wpdb;
+		$rows = $wpdb->get_results( $wpdb->prepare(
+			"SELECT tt.term_id, tt.description FROM {$wpdb->term_relationships} r JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = r.term_taxonomy_id WHERE r.object_id = %d AND tt.taxonomy = %s",
+			$id, $taxonomy
+		), ARRAY_A );
+		if ( ! is_array( $rows ) || $wpdb->last_error || count( $rows ) > 1 ) {
+			return new WP_Error( 'swq_ml_relationship_invalid', 'A Polylang relationship could not be uniquely read.', [ 'id' => $id, 'taxonomy' => $taxonomy ] );
+		}
+		wp_cache_delete( $id, $taxonomy . '_relationships' );
+		if ( $rows ) {
+			wp_cache_delete( (int) $rows[0]['term_id'], 'terms' );
+		}
+		return $rows[0] ?? null;
+	}
+
+	private static function language( string $kind, int $id ) {
+		$model = self::model( $kind );
+		if ( ! $model ) {
+			return new WP_Error( 'swq_ml_polylang_unavailable', 'Polylang is unavailable.' );
+		}
+		$row = self::relationship( $id, $model->get_tax_language() );
+		if ( is_wp_error( $row ) ) {
+			return $row;
+		}
+		if ( ! $row ) {
+			return new WP_Error( 'swq_ml_language_missing', 'The object has no assigned language.', [ 'id' => $id ] );
+		}
+		$language = 'post' === $kind ? pll_get_post_language( $id ) : pll_get_term_language( $id );
+		$language_object = $language ? PLL()->model->get_language( $language ) : null;
+		if ( ! $language_object || (int) $language_object->get_tax_prop( $model->get_tax_language(), 'term_id' ) !== (int) $row['term_id'] ) {
+			return new WP_Error( 'swq_ml_language_invalid', 'Polylang API and database language relationship disagree.', [ 'id' => $id ] );
+		}
+		return $language;
+	}
+
+	private static function map( array $map ): array {
+		$map = array_map( 'intval', $map );
+		ksort( $map );
+		return $map;
+	}
+
+	/**
+	 * Polylang 3.9.x caches both relationships and serialized group terms per Host.
+	 * Compare its public API with the fresh group row and every member's relationship
+	 * before a write. The SQL above is read-only; all mutations use WP/PLL APIs.
+	 */
+	public static function group( string $kind, int $id ) {
+		if ( ! self::$locked ) {
+			return self::locked( static fn() => self::group( $kind, $id ) );
+		}
+		$model = self::model( $kind );
+		$language = self::language( $kind, $id );
+		if ( is_wp_error( $language ) ) {
+			return $language;
+		}
+		$object_type = 'post' === $kind ? get_post_type( $id ) : ( self::term( $id )->taxonomy ?? null );
+		if ( ! $object_type ) {
+			return new WP_Error( 'swq_ml_object_missing', 'The translation object does not exist.' );
+		}
+		$taxonomy = $model->get_tax_translations();
+		$row = self::relationship( $id, $taxonomy );
+		if ( is_wp_error( $row ) ) {
+			return $row;
+		}
+		$expected = [ $language => $id ];
+		if ( $row ) {
+			$raw = @unserialize( $row['description'], [ 'allowed_classes' => false ] );
+			if ( ! is_array( $raw ) ) {
+				return new WP_Error( 'swq_ml_group_invalid', 'Invalid Polylang translation group.', [ 'id' => $id ] );
+			}
+			$expected = array_intersect_key( $raw, array_flip( pll_languages_list( [ 'fields' => 'slug' ] ) ) );
+			if ( ! isset( $expected[$language] ) || (int) $expected[$language] !== $id ) {
+				return new WP_Error( 'swq_ml_group_invalid', 'The translation group does not contain its own member.', [ 'id' => $id ] );
+			}
+			foreach ( $expected as $lang => $member ) {
+				if ( ( ! is_int( $member ) && ( ! is_string( $member ) || ! ctype_digit( $member ) ) ) || (int) $member < 1 || self::language( $kind, (int) $member ) !== $lang ) {
+					return new WP_Error( 'swq_ml_group_invalid', 'A translation member has an invalid language or ID.', [ 'id' => $id, 'member' => $member ] );
+				}
+				$member_type = 'post' === $kind ? get_post_type( (int) $member ) : ( self::term( (int) $member )->taxonomy ?? null );
+				if ( $member_type !== $object_type ) {
+					return new WP_Error( 'swq_ml_group_invalid', 'The translation group includes an object of the wrong type.' );
+				}
+				$member_row = self::relationship( (int) $member, $taxonomy );
+				if ( is_wp_error( $member_row ) || ! $member_row || (int) $member_row['term_id'] !== (int) $row['term_id'] ) {
+					return new WP_Error( 'swq_ml_group_invalid', 'A translation group member has a different relationship.', [ 'id' => $id, 'member' => $member ] );
+				}
+			}
+		}
+		$actual = 'post' === $kind ? pll_get_post_translations( $id ) : pll_get_term_translations( $id );
+		if ( ! is_array( $actual ) || self::map( $actual ) !== self::map( $expected ) ) {
+			return new WP_Error( 'swq_ml_group_stale', 'Polylang API and database translation group disagree.', [ 'id' => $id ] );
+		}
+		return self::map( $expected );
+	}
+
+	/** Union both sides. A language collision must be decided before saving. */
+	public static function link( string $kind, array $members ) {
+		return self::locked( static function () use ( $kind, $members ) {
+			$union = [];
+			$type = null;
+			foreach ( $members as $lang => $id ) {
+				if ( self::language( $kind, (int) $id ) !== $lang ) {
+					return new WP_Error( 'swq_ml_language_mismatch', 'Refusing to link a member under the wrong language.' );
+				}
+				if ( ( $union[$lang] ?? 0 ) === (int) $id ) {
+					continue; // The first read already validated this whole group.
+				}
+				$group = self::group( $kind, (int) $id );
+				if ( is_wp_error( $group ) ) {
+					return $group;
+				}
+				$member_type = 'post' === $kind ? get_post_type( (int) $id ) : self::term( (int) $id )->taxonomy;
+				if ( null !== $type && $type !== $member_type ) {
+					return new WP_Error( 'swq_ml_group_type_conflict', 'Cannot link different object types.' );
+				}
+				$type = $member_type;
+				foreach ( $group as $code => $member ) {
+					if ( isset( $union[$code] ) && $union[$code] !== $member ) {
+						return new WP_Error( 'swq_ml_group_conflict', 'Two translation groups have different members in the same language.', [ 'language' => $code, 'ids' => [ $union[$code], $member ] ] );
+					}
+					$union[$code] = $member;
+				}
+			}
+			return $union ? self::save_group( $kind, $union ) : true;
+		} );
+	}
+
+	private static function save_group( string $kind, array $map, bool $recover = false ) {
+		$map = self::map( $map );
+		// Preserve the existing group if it is already complete.
+		$first = (int) reset( $map );
+		$current = self::group( $kind, $first );
+		if ( is_wp_error( $current ) && ! $recover ) {
+			return $current;
+		}
+		if ( ! is_wp_error( $current ) && $current === $map ) {
+			return true;
+		}
+		$result = 'post' === $kind ? pll_save_post_translations( $map ) : pll_save_term_translations( $map );
+		if ( ! is_array( $result ) || self::map( $result ) !== $map ) {
+			return new WP_Error( 'swq_ml_group_save_failed', 'Polylang did not save the complete translation group.' );
+		}
+		// group() checks every member's physical relationship and language.
+		if ( self::group( $kind, $first ) !== $map ) {
+			return new WP_Error( 'swq_ml_group_verify_failed', 'Translation group verification failed.', [ 'id' => $first ] );
+		}
+		do_action( 'swq_multilingual_relations_changed', $kind, array_values( $map ) );
+		return true;
+	}
+
+	public static function set_post_language( int $id, string $to ) {
+		return self::locked( static function () use ( $id, $to ) {
+			if ( ! in_array( $to, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) {
+				return new WP_Error( 'swq_ml_language_invalid', 'Unknown target language.' );
+			}
+			$language = self::language( 'post', $id );
+			if ( $language === $to ) {
+				return true;
+			}
+			$map = [];
+			if ( ! is_wp_error( $language ) ) {
+				$map = self::group( 'post', $id );
+				if ( is_wp_error( $map ) ) {
+					return $map;
+				}
+				if ( isset( $map[$to] ) && $map[$to] !== $id ) {
+					return new WP_Error( 'swq_ml_group_conflict', 'Changing the language would displace another post translation.' );
+				}
+				unset( $map[$language] );
+			} else {
+				if ( 'swq_ml_language_missing' !== $language->get_error_code() ) {
+					return $language;
+				}
+				$row = self::relationship( $id, self::model( 'post' )->get_tax_translations() );
+				if ( null !== $row ) {
+					return new WP_Error( 'swq_ml_group_invalid', 'A post with a translation group has no valid language.' );
+				}
+			}
+			pll_set_post_language( $id, $to );
+			if ( self::language( 'post', $id ) !== $to ) {
+				return new WP_Error( 'swq_ml_language_save_failed', 'Post language assignment failed.' );
+			}
+			$map[$to] = $id;
+			$result = self::link( 'post', $map );
+			if ( true === $result ) {
+				do_action( 'swq_multilingual_relations_changed', 'post', array_values( $map ) );
+			}
+			return $result;
+		} );
+	}
+
+	private static function option( string $key, $default = false ) {
+		// Journal and redirect options are non-autoloaded. Read fresh on the writer Host.
+		wp_cache_delete( $key, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		return get_option( $key, $default );
+	}
+
+	private static function put_option( string $key, $value ): bool {
+		self::option( $key );
+		update_option( $key, $value, false );
+		return self::option( $key ) === $value;
+	}
+
+	public static function canonical_term( int $id ): int {
+		if ( self::term( $id ) instanceof WP_Term ) {
+			return $id;
+		}
+		$aliases = self::option( self::ALIASES, [] );
+		$seen = [];
+		while ( isset( $aliases[$id] ) && ! isset( $seen[$id] ) ) {
+			$seen[$id] = true;
+			$id = (int) $aliases[$id];
+		}
+		return $id;
+	}
+
+	private static function pending_error() {
+		$pending = self::option( self::PENDING );
+		return is_array( $pending ) ? new WP_Error( 'swq_ml_merge_pending', 'A tag merge needs to be resumed before another term mutation.', [ 'plan_id' => $pending['id'] ] ) : null;
+	}
+
+	/** The existing SlyTranslate runtime supplies model selection, prompting and validation. */
+	private static function translate( string $text, string $to, string $from, string $hint ) {
+		$fixed = apply_filters( 'swq_ml_term_translation', null, $text, $to, $from, $hint );
+		if ( null !== $fixed ) {
+			return $fixed;
+		}
+		return \SlyTranslate\TranslationRuntime::translate_text( $text, $to, $from, $hint );
+	}
+
+	private static function term( int $id, string $taxonomy = '' ) {
+		wp_cache_delete( $id, 'terms' );
+		return get_term( $id, $taxonomy );
+	}
+
+	private static function stored_name( string $name, string $taxonomy ): string {
+		return wp_unslash( (string) sanitize_term_field( 'name', wp_slash( trim( $name ) ), 0, $taxonomy, 'db' ) );
+	}
+
+	private static function exact_terms( string $taxonomy, string $language, string $name, int $parent ) {
+		$args = [ 'taxonomy' => $taxonomy, 'lang' => $language, 'name' => $name, 'hide_empty' => false, 'cache_results' => false, 'fields' => 'ids' ];
+		if ( is_taxonomy_hierarchical( $taxonomy ) ) {
+			$args['parent'] = $parent;
+		}
+		$ids = get_terms( $args );
+		if ( is_wp_error( $ids ) ) {
+			return $ids;
+		}
+		$matches = [];
+		foreach ( $ids as $id ) {
+			$term = self::term( (int) $id, $taxonomy );
+			// SQL collations can match case/accent variants. Only the real stored name is identity.
+			if ( $term instanceof WP_Term && $term->name === $name && self::language( 'term', (int) $id ) === $language ) {
+				$matches[] = (int) $id;
+			}
+		}
+		sort( $matches, SORT_NUMERIC );
+		return $matches;
+	}
+
+	/**
+	 * Core can return an existing ID as a successful wp_insert_term result after
+	 * its last-minute slug uniqueness check. Only assign language if Core actually
+	 * fired created_term for the returned ID. The Polylang slug filters supply the
+	 * insertion context without using its unconditional language-assignment wrapper.
+	 */
+	private static function insert_term( string $name, string $taxonomy, string $to, int $parent, string $description ) {
+		$language = PLL()->model->get_language( $to );
+		$language_filter = static fn( $current, $tax ) => $tax === $taxonomy ? $language : $current;
+		$parent_filter = static fn( $current, $tax ) => $tax === $taxonomy ? $parent : $current;
+		$created = [];
+		$observe = static function ( $id, $tt_id, $tax ) use ( &$created, $taxonomy ) {
+			if ( $tax === $taxonomy ) { $created[(int) $id] = true; }
+		};
+		add_filter( 'pll_inserted_term_language', $language_filter, PHP_INT_MAX, 2 );
+		add_filter( 'pll_inserted_term_parent', $parent_filter, PHP_INT_MAX, 2 );
+		add_action( 'created_term', $observe, PHP_INT_MAX, 3 );
+		try {
+			$result = wp_insert_term( wp_slash( $name ), $taxonomy, [ 'parent' => $parent, 'description' => wp_slash( $description ) ] );
+		} finally {
+			remove_action( 'created_term', $observe, PHP_INT_MAX );
+			remove_filter( 'pll_inserted_term_parent', $parent_filter, PHP_INT_MAX );
+			remove_filter( 'pll_inserted_term_language', $language_filter, PHP_INT_MAX );
+		}
+		if ( is_wp_error( $result ) ) { return $result; }
+		$id = (int) $result['term_id'];
+		if ( ! isset( $created[$id] ) ) {
+			return new WP_Error( 'term_exists', 'Core returned an existing term ID; only an exact name/language match may be reused.', $id );
+		}
+		$term = self::term( $id, $taxonomy );
+		if ( ! $term instanceof WP_Term || $term->name !== self::stored_name( $name, $taxonomy ) || (int) $term->parent !== $parent ) {
+			return new WP_Error( 'swq_ml_created_term_mismatch', 'The newly created term does not match the formal name and parent.', [ 'term_id' => $id ] );
+		}
+		$current = self::language( 'term', $id );
+		if ( $current !== $to ) {
+			if ( ! is_wp_error( $current ) ) {
+				$group = self::group( 'term', $id );
+				if ( is_wp_error( $group ) || count( $group ) !== 1 ) {
+					return new WP_Error( 'swq_ml_created_term_conflict', 'A newly created term acquired another translation group unexpectedly.', [ 'term_id' => $id ] );
+				}
+			} elseif ( 'swq_ml_language_missing' !== $current->get_error_code() ) {
+				return $current;
+			}
+			pll_set_term_language( $id, $to );
+		}
+		return self::language( 'term', $id ) === $to ? $result : new WP_Error( 'swq_ml_language_save_failed', 'The new term language was not saved.', [ 'term_id' => $id ] );
+	}
+
+	/** Resolve a term, with no placeholder creation and no language reassignment. */
+	public static function resolve_term( int $id, string $to, string $from, ?string $translated_name = null ) {
+		return self::locked( static function () use ( $id, $to, $from, $translated_name ) {
+			if ( $error = self::pending_error() ) {
+				return $error;
+			}
+			$id = self::canonical_term( $id );
+			$term = self::term( $id );
+			if ( ! $term instanceof WP_Term || ! pll_is_translated_taxonomy( $term->taxonomy ) || self::language( 'term', $id ) !== $from || $from === $to || ! in_array( $to, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) {
+				return new WP_Error( 'swq_ml_invalid_term', 'Invalid source term, taxonomy or target language.', [ 'term_id' => $id ] );
+			}
+			$group = self::group( 'term', $id );
+			if ( is_wp_error( $group ) ) {
+				return $group;
+			}
+			$parent = 0;
+			if ( is_taxonomy_hierarchical( $term->taxonomy ) && $term->parent ) {
+				// Resolve from root to leaf; reject corrupt cycles before recursive creation.
+				$ancestors = get_ancestors( $id, $term->taxonomy, 'taxonomy' );
+				if ( in_array( $id, $ancestors, true ) ) {
+					return new WP_Error( 'swq_ml_parent_cycle', 'A taxonomy contains a parent cycle.' );
+				}
+				if ( isset( $group[$to] ) ) {
+					$parent_group = self::group( 'term', (int) $term->parent );
+					if ( is_wp_error( $parent_group ) || ! isset( $parent_group[$to] ) ) {
+						return new WP_Error( 'swq_ml_parent_mismatch', 'An existing translated child lacks a linked target parent.' );
+					}
+				}
+				$parent = self::resolve_term( (int) $term->parent, $to, $from );
+				if ( is_wp_error( $parent ) ) {
+					return $parent;
+				}
+			}
+			if ( isset( $group[$to] ) ) {
+				$existing = self::term( $group[$to], $term->taxonomy );
+				if ( ! $existing instanceof WP_Term || (int) $existing->parent !== $parent ) {
+					return new WP_Error( 'swq_ml_parent_mismatch', 'The linked target term has an unexpected taxonomy or parent.' );
+				}
+				if ( null !== $translated_name && $existing->name !== self::stored_name( $translated_name, $term->taxonomy ) ) {
+					return new WP_Error( 'swq_ml_existing_name_mismatch', 'The linked target name differs from the supplied formal translation; review the historical term before changing it.', [ 'source_id' => $id, 'target_id' => $existing->term_id ] );
+				}
+				return $group[$to];
+			}
+			if ( ! current_user_can( get_taxonomy( $term->taxonomy )->cap->manage_terms ) ) {
+				return new WP_Error( 'swq_ml_term_forbidden', 'The current user cannot manage translated terms.' );
+			}
+			$name = $translated_name ?? self::translate( $term->name, $to, $from, 'This is a taxonomy term name. Translate it concisely and return only the translated name.' );
+			if ( is_wp_error( $name ) ) {
+				return $name;
+			}
+			if ( ! is_string( $name ) ) {
+				return new WP_Error( 'swq_ml_invalid_term_name', 'The translation did not return a text value.' );
+			}
+			$raw_name = $name;
+			$name = self::stored_name( $raw_name, $term->taxonomy );
+			if ( '' === $name ) {
+				return new WP_Error( 'swq_ml_empty_term_name', 'The translated term name is empty.' );
+			}
+			$matches = self::exact_terms( $term->taxonomy, $to, $name, (int) $parent );
+			if ( is_wp_error( $matches ) ) {
+				return $matches;
+			}
+			if ( ! $matches ) {
+				$description = '';
+				if ( '' !== trim( $term->description ) ) {
+					$description = self::translate( $term->description, $to, $from, '' );
+					if ( is_wp_error( $description ) ) {
+						return $description;
+					}
+				}
+				$inserted = self::insert_term( $raw_name, $term->taxonomy, $to, (int) $parent, (string) $description );
+				if ( is_wp_error( $inserted ) && 'term_exists' !== $inserted->get_error_code() ) {
+					return $inserted;
+				}
+				// Never reassign the term_exists ID; re-query and validate real language/name.
+				$matches = self::exact_terms( $term->taxonomy, $to, $name, (int) $parent );
+				if ( is_wp_error( $matches ) || ! $matches ) {
+					return is_wp_error( $matches ) ? $matches : new WP_Error( 'swq_ml_insert_conflict', 'The term could not be created or exactly matched in the requested language.' );
+				}
+			}
+			if ( 'post_tag' !== $term->taxonomy && count( $matches ) !== 1 ) {
+				return new WP_Error( 'swq_ml_term_ambiguous', 'Multiple matching terms require review.' );
+			}
+			foreach ( $matches as $match ) {
+				$id = self::canonical_term( $id );
+				$match = self::canonical_term( $match );
+				$group = self::group( 'term', $id );
+				if ( is_wp_error( $group ) ) {
+					return $group;
+				}
+				$result = self::link( 'term', [ $from => $id, $to => $match ] );
+				if ( is_wp_error( $result ) && 'swq_ml_group_conflict' === $result->get_error_code() && 'post_tag' === $term->taxonomy ) {
+					$plan = self::preview_merge( $id, $match, $to, $name );
+					if ( is_wp_error( $plan ) ) {
+						return $plan;
+					}
+					$result = self::execute_plan( $plan );
+				}
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+			}
+			$id = self::canonical_term( $id );
+			$group = self::group( 'term', $id );
+			return is_wp_error( $group ) ? $group : ( $group[$to] ?? new WP_Error( 'swq_ml_group_verify_failed', 'Target term is missing after resolution.' ) );
+		} );
+	}
+
+	private static function post_tags( int $post_id ) {
+		$ids = wp_get_object_terms( $post_id, 'post_tag', [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ] );
+		if ( is_wp_error( $ids ) ) {
+			return $ids;
+		}
+		$ids = array_map( 'intval', $ids );
+		sort( $ids, SORT_NUMERIC );
+		return $ids;
+	}
+
+	/** A preview is based only on a confirmed exact target-language name collision. */
+	public static function preview_merge( int $left, int $right, string $target, string $name, int $preferred_zh = 0 ) {
+		return self::locked( static function () use ( $left, $right, $target, $name, $preferred_zh ) {
+			$left = self::canonical_term( $left );
+			$right = self::canonical_term( $right );
+			$a = self::group( 'term', $left );
+			$b = self::group( 'term', $right );
+			if ( is_wp_error( $a ) || is_wp_error( $b ) ) {
+				return is_wp_error( $a ) ? $a : $b;
+			}
+			$name = self::stored_name( $name, 'post_tag' );
+			if ( '' === $name || ! isset( $a[$target] ) && ! isset( $b[$target] ) ) {
+				return new WP_Error( 'swq_ml_no_collision', 'At least one existing target-language tag must have the translated name.' );
+			}
+			$term_snapshots = [];
+			foreach ( [ $a, $b ] as $group ) {
+				foreach ( $group as $lang => $id ) {
+					$term = self::term( $id, 'post_tag' );
+					if ( ! $term instanceof WP_Term || ( $lang === $target && $term->name !== $name ) ) {
+						return new WP_Error( 'swq_ml_no_collision', 'The groups are not tags with an exact matching target-language name.' );
+					}
+					$term_snapshots[$id] = [ 'language' => $lang, 'name' => $term->name, 'slug' => $term->slug ];
+				}
+			}
+			ksort( $term_snapshots );
+			if ( $a === $b ) {
+				return [ 'status' => 'already_merged', 'keep' => $a, 'remove' => [], 'redirects' => [] ];
+			}
+			$zh = self::CANONICAL_TAG_LANGUAGE;
+			if ( $preferred_zh ) {
+				if ( $preferred_zh !== ( $a[$zh] ?? 0 ) && $preferred_zh !== ( $b[$zh] ?? 0 ) ) {
+					return new WP_Error( 'swq_ml_canonical_invalid', 'The specified Chinese tag is not a member of either group.' );
+				}
+				$swap = $preferred_zh === ( $b[$zh] ?? 0 );
+			} else {
+				if ( ! isset( $a[$zh] ) && ! isset( $b[$zh] ) ) {
+					return new WP_Error( 'swq_ml_canonical_missing', 'Neither tag group has a Chinese canonical member; manual review is required.' );
+				}
+				$swap = ! isset( $a[$zh] ) || ( isset( $b[$zh] ) && $b[$zh] < $a[$zh] );
+			}
+			if ( $swap ) {
+				[ $a, $b ] = [ $b, $a ];
+			}
+			$keep = self::map( $a + $b );
+			$remove = [];
+			$redirects = [];
+			$posts = [];
+			foreach ( $b as $lang => $old ) {
+				if ( $keep[$lang] === $old ) {
+					continue;
+				}
+				$new = $keep[$lang];
+				$remove[$old] = $new;
+				$old_url = get_term_link( $old, 'post_tag' );
+				$new_url = get_term_link( $new, 'post_tag' );
+				if ( is_wp_error( $old_url ) || is_wp_error( $new_url ) || ! self::valid_archive_url( $old_url, $lang ) || ! self::valid_archive_url( $new_url, $lang ) ) {
+					return new WP_Error( 'swq_ml_url_invalid', 'Could not resolve the real tag URLs.' );
+				}
+				if ( self::url_key( $old_url ) !== self::url_key( $new_url ) ) {
+					$redirects[] = [ 'from' => $old_url, 'to' => $new_url, 'old_id' => $old, 'new_id' => $new ];
+				}
+				$objects = get_objects_in_term( $old, 'post_tag' );
+				if ( is_wp_error( $objects ) ) {
+					return $objects;
+				}
+				foreach ( $objects as $post_id ) {
+					$post_id = (int) $post_id;
+					if ( ! isset( $posts[$post_id] ) ) {
+						$tags = self::post_tags( $post_id );
+						if ( is_wp_error( $tags ) ) {
+							return $tags;
+						}
+						$posts[$post_id] = $tags;
+					}
+					if ( ! in_array( $old, $posts[$post_id], true ) || self::language( 'post', $post_id ) !== $lang ) {
+						return new WP_Error( 'swq_ml_invalid_article_tag', 'An article/tag relationship is inconsistent and needs review.', [ 'post_id' => $post_id, 'term_id' => $old ] );
+					}
+					foreach ( $posts[$post_id] as $tag_id ) {
+						if ( self::language( 'term', $tag_id ) !== $lang ) {
+							return new WP_Error( 'swq_ml_invalid_article_tag', 'An affected article already has a foreign-language tag; review before merging.', [ 'post_id' => $post_id, 'term_id' => $tag_id ] );
+						}
+					}
+				}
+			}
+			ksort( $posts );
+			$plan = [ 'status' => 'prepared', 'left' => $left, 'right' => $right, 'target' => $target, 'name' => $name, 'preferred_zh' => $preferred_zh, 'a' => $a, 'b' => $b, 'keep' => $keep, 'remove' => $remove, 'terms' => $term_snapshots, 'posts' => $posts, 'redirects' => $redirects ];
+			$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
+			return $plan;
+		} );
+	}
+
+	public static function execute_plan( array $plan ) {
+		return self::locked( static function () use ( $plan ) {
+			if ( $error = self::pending_error() ) {
+				return $error;
+			}
+			if ( 'already_merged' === ( $plan['status'] ?? '' ) ) {
+				return $plan;
+			}
+			if ( ! isset( $plan['left'], $plan['right'], $plan['target'], $plan['name'], $plan['preferred_zh'], $plan['id'] ) ) {
+				return new WP_Error( 'swq_ml_plan_invalid', 'Invalid merge plan.' );
+			}
+			$fresh = self::preview_merge( $plan['left'], $plan['right'], $plan['target'], $plan['name'], $plan['preferred_zh'] );
+			if ( is_wp_error( $fresh ) ) {
+				return $fresh;
+			}
+			if ( ( $fresh['id'] ?? '' ) !== $plan['id'] ) {
+				return new WP_Error( 'swq_ml_plan_stale', 'The merge plan has changed; obtain a new preview.' );
+			}
+			if ( ! self::can_merge( $fresh ) ) {
+				return new WP_Error( 'swq_ml_merge_forbidden', 'Insufficient permissions to merge all tags and article relationships.' );
+			}
+			if ( ! self::put_option( self::PENDING, $fresh ) ) {
+				return new WP_Error( 'swq_ml_journal_failed', 'The merge journal could not be persisted.' );
+			}
+			return self::apply_plan( $fresh );
+		} );
+	}
+
+	public static function resume_merge( string $id ) {
+		return self::locked( static function () use ( $id ) {
+			$plan = self::option( self::PENDING );
+			if ( ! is_array( $plan ) || $plan['id'] !== $id ) {
+				$completed = preg_match( '/^[a-f0-9]{64}$/D', $id ) ? self::option( 'swq_ml_tag_merge_' . $id ) : false;
+				return is_array( $completed ) ? $completed : new WP_Error( 'swq_ml_plan_missing', 'No matching pending or completed merge.' );
+			}
+			return self::can_merge( $plan ) ? self::apply_plan( $plan ) : new WP_Error( 'swq_ml_merge_forbidden', 'Insufficient permissions to resume the merge.' );
+		} );
+	}
+
+	private static function can_merge( array $plan ): bool {
+		if ( ! current_user_can( get_taxonomy( 'post_tag' )->cap->manage_terms ) ) {
+			return false;
+		}
+		foreach ( array_keys( $plan['remove'] ) as $id ) {
+			if ( self::term( $id, 'post_tag' ) instanceof WP_Term && ! current_user_can( 'delete_term', $id ) ) {
+				return false;
+			}
+		}
+		foreach ( array_keys( $plan['posts'] ) as $id ) {
+			if ( ! current_user_can( 'edit_post', $id ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static function final_tags( array $before, array $remove ): array {
+		$expected = array_values( array_unique( array_map( static fn( $id ) => $remove[$id] ?? $id, $before ) ) );
+		sort( $expected, SORT_NUMERIC );
+		return $expected;
+	}
+
+	private static function update_stage( array &$plan, string $stage ) {
+		$plan['status'] = $stage;
+		return self::put_option( self::PENDING, $plan ) ? true : new WP_Error( 'swq_ml_journal_failed', 'Could not persist the merge stage.', [ 'plan_id' => $plan['id'] ] );
+	}
+
+	/** Do not let taxonomy synchronization rewrite unrelated translations during a merge. */
+	public static function exclude_tag_sync( array $taxonomies ): array {
+		return array_values( array_diff( $taxonomies, [ 'post_tag' ] ) );
+	}
+
+	private static function verify_articles( array $plan, bool $deleted ) {
+		foreach ( $plan['posts'] as $post_id => $before ) {
+			$current = self::post_tags( (int) $post_id );
+			$expected = self::final_tags( $before, $plan['remove'] );
+			if ( is_wp_error( $current ) || array_diff( $expected, $current ) || ( $deleted && array_intersect( array_keys( $plan['remove'] ), $current ) ) ) {
+				return new WP_Error( 'swq_ml_articles_verify_failed', 'Article tag migration is incomplete.', [ 'plan_id' => $plan['id'], 'post_id' => $post_id ] );
+			}
+		}
+		return true;
+	}
+
+	private static function verify_no_new_articles( array $plan ) {
+		foreach ( $plan['remove'] as $old => $new ) {
+			if ( ! self::term( $old, 'post_tag' ) instanceof WP_Term ) {
+				continue;
+			}
+			$objects = get_objects_in_term( $old, 'post_tag' );
+			if ( is_wp_error( $objects ) || array_diff( array_map( 'intval', $objects ), array_keys( $plan['posts'] ) ) ) {
+				return new WP_Error( 'swq_ml_articles_changed', 'Article relationships changed after preview; stop and review the pending merge.', [ 'plan_id' => $plan['id'], 'term_id' => $old ] );
+			}
+			foreach ( $objects as $post_id ) {
+
+				$tags = self::post_tags( (int) $post_id );
+				if ( is_wp_error( $tags ) || ! in_array( $new, $tags, true ) ) {
+					return new WP_Error( 'swq_ml_articles_verify_failed', 'A source article has not acquired the retained tag.', [ 'plan_id' => $plan['id'], 'post_id' => $post_id ] );
+				}
+			}
+		}
+		return true;
+	}
+
+	/** Reject any intervening unrelated group link; a partial save may contain a subset of the journaled IDs. */
+	private static function validate_plan_scope( array $plan ) {
+		$allowed = [];
+		foreach ( [ $plan['a'], $plan['b'] ] as $group ) {
+			foreach ( $group as $language => $id ) {
+				$allowed[$id] = $language;
+			}
+		}
+		$taxonomy = self::model( 'term' )->get_tax_translations();
+		foreach ( $allowed as $id => $language ) {
+			$term = self::term( $id, 'post_tag' );
+			if ( ! $term instanceof WP_Term ) {
+				if ( isset( $plan['remove'][$id] ) && in_array( $plan['status'], [ 'linked', 'deleted' ], true ) ) {
+					continue;
+				}
+				return new WP_Error( 'swq_ml_plan_changed', 'A required tag disappeared after the merge preview.', [ 'plan_id' => $plan['id'], 'term_id' => $id ] );
+			}
+			if ( self::language( 'term', $id ) !== $language || $term->name !== $plan['terms'][$id]['name'] || $term->slug !== $plan['terms'][$id]['slug'] ) {
+				return new WP_Error( 'swq_ml_plan_changed', 'A journaled tag changed language, name or URL slug.', [ 'plan_id' => $plan['id'], 'term_id' => $id ] );
+			}
+			$row = self::relationship( $id, $taxonomy );
+			if ( is_wp_error( $row ) ) {
+				return $row;
+			}
+			if ( ! $row ) { continue; }
+			$physical = get_objects_in_term( (int) $row['term_id'], $taxonomy );
+			$raw = @unserialize( $row['description'], [ 'allowed_classes' => false ] );
+			if ( is_wp_error( $physical ) || ! is_array( $raw ) || array_diff( array_map( 'intval', $physical ), array_keys( $allowed ) ) ) {
+				return new WP_Error( 'swq_ml_plan_changed', 'A journaled group has an unrelated member or unreadable description.', [ 'plan_id' => $plan['id'] ] );
+			}
+			foreach ( array_intersect_key( $raw, array_flip( pll_languages_list( [ 'fields' => 'slug' ] ) ) ) as $code => $member ) {
+				if ( ! is_numeric( $member ) || ( $allowed[(int) $member] ?? null ) !== $code ) {
+					return new WP_Error( 'swq_ml_plan_changed', 'A journaled group has an unexpected language mapping.', [ 'plan_id' => $plan['id'] ] );
+				}
+			}
+		}
+		return true;
+	}
+
+	/** Recoverable forward-only merge: journal -> add -> verify -> link -> redirect -> delete -> verify. */
+	private static function apply_plan( array $plan ) {
+		add_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX );
+		try {
+			$result = self::validate_plan_scope( $plan );
+			if ( is_wp_error( $result ) ) { return $result; }
+			if ( 'prepared' === $plan['status'] ) {
+				foreach ( $plan['posts'] as $post_id => $before ) {
+					$current = self::post_tags( (int) $post_id );
+					if ( is_wp_error( $current ) || array_diff( $before, $current ) ) {
+						return new WP_Error( 'swq_ml_articles_changed', 'An article lost a tag after preview; review the pending journal.', [ 'plan_id' => $plan['id'], 'post_id' => $post_id ] );
+					}
+					$add = array_diff( self::final_tags( $before, $plan['remove'] ), $current );
+					if ( $add ) {
+						$result = wp_add_object_terms( (int) $post_id, array_values( $add ), 'post_tag' );
+						if ( is_wp_error( $result ) ) {
+							return $result;
+						}
+					}
+				}
+				$result = self::verify_articles( $plan, false );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+				$result = self::verify_no_new_articles( $plan );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+				$result = self::update_stage( $plan, 'migrated' );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+			}
+			if ( 'migrated' === $plan['status'] ) {
+				// The deliberate omissions here are precisely the journaled losing members.
+				$result = self::save_group( 'term', $plan['keep'], true );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+				$result = self::update_stage( $plan, 'linked' );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+			}
+			if ( 'linked' === $plan['status'] ) {
+				$result = self::validate_plan_scope( $plan );
+				if ( is_wp_error( $result ) ) { return $result; }
+				if ( self::group( 'term', (int) reset( $plan['keep'] ) ) !== $plan['keep'] ) {
+					return new WP_Error( 'swq_ml_group_verify_failed', 'Retained group changed before deletion.', [ 'plan_id' => $plan['id'] ] );
+				}
+				$result = self::verify_articles( $plan, false );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+				$result = self::verify_no_new_articles( $plan );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+				// Persist real URL redirects and aliases before any destructive operation.
+				$redirects = self::option( self::REDIRECTS, [] );
+				foreach ( $plan['redirects'] as $redirect ) {
+					$redirects[self::url_key( $redirect['from'] )] = $redirect['to'];
+				}
+				$aliases = self::option( self::ALIASES, [] );
+				foreach ( $plan['remove'] as $old => $new ) {
+					$aliases[$old] = $new;
+				}
+				if ( ! self::put_option( self::REDIRECTS, $redirects ) || ! self::put_option( self::ALIASES, $aliases ) ) {
+					return new WP_Error( 'swq_ml_journal_failed', 'Could not persist tag redirects and aliases before deletion.' );
+				}
+				foreach ( $plan['remove'] as $old => $new ) {
+					if ( ! self::term( $old, 'post_tag' ) instanceof WP_Term ) {
+						continue;
+					}
+					$result = self::verify_no_new_articles( $plan );
+					if ( is_wp_error( $result ) ) {
+						return $result;
+					}
+					$result = wp_delete_term( $old, 'post_tag', [ 'default' => $new, 'force_default' => true ] );
+					if ( true !== $result || self::term( $old, 'post_tag' ) instanceof WP_Term ) {
+						return is_wp_error( $result ) ? $result : new WP_Error( 'swq_ml_delete_failed', 'Could not delete the migrated tag.', [ 'plan_id' => $plan['id'], 'term_id' => $old ] );
+					}
+				}
+				$result = self::update_stage( $plan, 'deleted' );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+			}
+			$result = self::verify_articles( $plan, true );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			foreach ( $plan['keep'] as $member ) {
+				if ( self::group( 'term', $member ) !== $plan['keep'] ) {
+					return new WP_Error( 'swq_ml_group_verify_failed', 'Final tag group verification failed.', [ 'plan_id' => $plan['id'] ] );
+				}
+			}
+			do_action( 'swq_multilingual_tag_merge_completed', $plan );
+			$plan['status'] = 'completed';
+			if ( ! self::put_option( 'swq_ml_tag_merge_' . $plan['id'], $plan ) ) {
+				return new WP_Error( 'swq_ml_journal_failed', 'Could not persist the completed merge record.' );
+			}
+			delete_option( self::PENDING );
+			if ( self::option( self::PENDING ) ) {
+				return new WP_Error( 'swq_ml_journal_failed', 'Could not clear the completed pending merge.' );
+			}
+			return $plan;
+		} finally {
+			remove_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX );
+		}
+	}
+
+	private static function valid_archive_url( string $url, string $language ): bool {
+		$parts = wp_parse_url( $url );
+		$home = wp_parse_url( pll_home_url( $language ) );
+		return self::url_key( $url ) !== '' && ! empty( $parts['path'] ) && '/' !== $parts['path']
+			&& ! isset( $parts['query'] ) && ! isset( $parts['fragment'] )
+			&& strtolower( $parts['host'] ) === strtolower( $home['host'] ?? '' )
+			&& ( $parts['port'] ?? null ) === ( $home['port'] ?? null );
+	}
+
+	private static function url_key( string $url ): string {
+		$parts = wp_parse_url( $url );
+		if ( empty( $parts['host'] ) || ! in_array( $parts['scheme'] ?? '', [ 'http', 'https' ], true ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+			return '';
+		}
+		$path = rtrim( $parts['path'] ?? '/', '/' );
+		$path = implode( '/', array_map( static fn( $segment ) => rawurlencode( rawurldecode( $segment ) ), explode( '/', $path ) ) );
+		return strtolower( $parts['host'] ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) . $path;
+	}
+
+	/** Same exact old URL on the same host. Follow an existing redirect if its target was later merged. */
+	public static function redirect_target( string $url ): string {
+		$redirects = self::option( self::REDIRECTS, [] );
+		$key = self::url_key( $url );
+		$seen = [];
+		$target = '';
+		while ( $key && isset( $redirects[$key] ) ) {
+			if ( isset( $seen[$key] ) ) {
+				return '';
+			}
+			$seen[$key] = true;
+			$target = $redirects[$key];
+			$key = self::url_key( $target );
+		}
+		return $target;
+	}
+
+	public static function redirect_deleted_tag(): void {
+		if ( ! is_404() || ! in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) ) {
+			return;
+		}
+		$host = sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) );
+		$uri = wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' );
+		$target = self::redirect_target( 'https://' . $host . $uri );
+		if ( $target ) {
+			$query = wp_parse_url( $uri, PHP_URL_QUERY );
+			if ( is_string( $query ) && '' !== $query ) {
+				$target .= ( str_contains( $target, '?' ) ? '&' : '?' ) . $query;
+			}
+			wp_redirect( $target, 301, 'SWQ Multilingual Relations' );
+			exit;
+		}
+	}
+
+	/** Compatible response shape for SlyTranslate's existing translate-terms ability. */
+	public static function bulk( $input ) {
+		$input = is_array( $input ) ? $input : [];
+		if ( ! function_exists( 'pll_languages_list' ) || ! class_exists( '\\SlyTranslate\\TranslationRuntime' ) ) {
+			return new WP_Error( 'swq_ml_dependencies_missing', 'Polylang and SlyTranslate are required.' );
+		}
+		$taxonomy = sanitize_key( $input['taxonomy'] ?? '' );
+		$to = sanitize_key( $input['target_language'] ?? '' );
+		$from = sanitize_key( $input['source_language'] ?? (string) pll_default_language() );
+		if ( ! taxonomy_exists( $taxonomy ) || ! pll_is_translated_taxonomy( $taxonomy ) || ! in_array( $to, pll_languages_list( [ 'fields' => 'slug' ] ), true ) || ! in_array( $from, pll_languages_list( [ 'fields' => 'slug' ] ), true ) || $from === $to ) {
+			return new WP_Error( 'swq_ml_invalid_input', 'A translated taxonomy and two different registered languages are required.' );
+		}
+		if ( ! current_user_can( get_taxonomy( $taxonomy )->cap->manage_terms ) ) {
+			return new WP_Error( 'swq_ml_term_forbidden', 'Insufficient term management permission.' );
+		}
+		$ids = isset( $input['term_ids'] ) && is_array( $input['term_ids'] ) ? array_values( array_unique( array_map( 'absint', $input['term_ids'] ) ) ) : get_terms( [ 'taxonomy' => $taxonomy, 'lang' => $from, 'hide_empty' => false, 'fields' => 'ids', 'cache_results' => false ] );
+		if ( is_wp_error( $ids ) ) {
+			return $ids;
+		}
+		$dry = ! empty( $input['dry_run'] );
+		return \SlyTranslate\TranslationRuntime::with_model_slug_override( $input, static function () use ( $ids, $taxonomy, $to, $from, $dry ) {
+			$results = [];
+			$totals = [ 'succeeded' => 0, 'failed' => 0, 'skipped' => 0 ];
+			foreach ( $ids as $original ) {
+				$id = self::canonical_term( (int) $original );
+				$term = self::term( $id, $taxonomy );
+				$group = $term instanceof WP_Term ? self::group( 'term', $id ) : new WP_Error( 'swq_ml_invalid_term', 'Source term does not exist in this taxonomy.' );
+				$status = 'failed';
+				$result = $group;
+				if ( ! is_wp_error( $group ) ) {
+					if ( ( $group[$from] ?? 0 ) !== $id ) {
+						$result = new WP_Error( 'swq_ml_invalid_term', 'Source term is in the wrong language.' );
+					} elseif ( $dry ) {
+						$result = $group[$to] ?? 0;
+						$status = $result ? 'skipped' : 'would_translate';
+					} else {
+						$result = self::resolve_term( $id, $to, $from );
+						$status = is_wp_error( $result ) ? 'failed' : ( isset( $group[$to] ) ? 'skipped' : 'success' );
+					}
+				}
+				if ( 'success' === $status ) { $totals['succeeded']++; }
+				elseif ( isset( $totals[$status] ) ) { $totals[$status]++; }
+				$results[] = [ 'term_id' => (int) $original, 'translated_term_id' => is_wp_error( $result ) ? 0 : (int) $result, 'status' => $status, 'error' => is_wp_error( $result ) ? $result->get_error_message() : null ];
+			}
+			return [ 'results' => $results, 'total' => count( $ids ), 'dry_run' => $dry ] + $totals;
+		} );
+	}
+}
+
+add_filter( 'pre_insert_term', [ SWQ_Multilingual_Relations::class, 'prevent_untranslated_copy' ], PHP_INT_MAX, 2 );
+
+/** Keep the native adapter's post creation, meta, Gutenberg and media lifecycle. */
+add_filter( 'slytranslate_adapter_candidates', static function ( $candidates ) {
+	foreach ( $candidates as $index => $candidate ) {
+		if ( ! $candidate instanceof \SlyTranslate\PolylangAdapter ) {
+			continue;
+		}
+		$candidates[$index] = new class extends \SlyTranslate\PolylangAdapter {
+			public function get_post_translations( int $post_id ): array {
+				$group = SWQ_Multilingual_Relations::group( 'post', $post_id );
+				return is_wp_error( $group ) ? [] : $group;
+			}
+
+			public function set_post_language( int $post_id, string $target_language ) {
+				return SWQ_Multilingual_Relations::set_post_language( $post_id, $target_language );
+			}
+
+			public function relink_post_translations( array $translations ) {
+				return SWQ_Multilingual_Relations::link( 'post', $translations );
+			}
+
+			public function link_translation( int $source_post_id, int $translated_post_id, string $target_lang ): bool {
+				$source = SWQ_Multilingual_Relations::group( 'post', $source_post_id );
+				if ( is_wp_error( $source ) ) {
+					return false;
+				}
+				$source_lang = array_search( $source_post_id, $source, true );
+				if ( ! is_string( $source_lang ) || $source_lang === $target_lang ) {
+					return false;
+				}
+				return true === SWQ_Multilingual_Relations::link( 'post', [ $source_lang => $source_post_id, $target_lang => $translated_post_id ] );
+			}
+
+			// Parent's static TermTranslationService fallback has no per-term extension hook.
+			// Our preflight resolves terms before calling parent::create_translation().
+			public function supports_term_translation(): bool {
+				return false;
+			}
+
+			public function create_translation( int $source_post_id, string $target_lang, array $data ) {
+				return SWQ_Multilingual_Relations::locked( function () use ( $source_post_id, $target_lang, $data ) {
+					$group = SWQ_Multilingual_Relations::group( 'post', $source_post_id );
+					if ( is_wp_error( $group ) ) {
+						return $group;
+					}
+					$from = array_search( $source_post_id, $group, true );
+					if ( ! is_string( $from ) || $from === $target_lang || ! isset( $this->get_languages()[$target_lang] ) ) {
+						return new WP_Error( 'swq_ml_invalid_post_language', 'Invalid source or target post language.' );
+					}
+					if ( isset( $group[$target_lang] ) && empty( $data['overwrite'] ) ) {
+						return new WP_Error( 'translation_exists', 'The target post translation already exists.' );
+					}
+					$taxonomies = get_object_taxonomies( get_post_type( $source_post_id ), 'names' );
+					foreach ( $taxonomies as $taxonomy ) {
+						if ( ! pll_is_translated_taxonomy( $taxonomy ) ) {
+							continue;
+						}
+						$ids = wp_get_object_terms( $source_post_id, $taxonomy, [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ] );
+						if ( is_wp_error( $ids ) ) {
+							return $ids;
+						}
+						foreach ( $ids as $id ) {
+							$id = SWQ_Multilingual_Relations::canonical_term( (int) $id );
+							$terms = SWQ_Multilingual_Relations::group( 'term', $id );
+							if ( is_wp_error( $terms ) ) {
+								return $terms;
+							}
+							if ( ! isset( $terms[$target_lang] ) && 'post_tag' !== $taxonomy && ! \SlyTranslate\TermTranslationService::is_enabled() ) {
+								return new WP_Error( 'swq_ml_term_missing', 'Translate the missing taxonomy term before translating the post.', [ 'term_id' => $id, 'taxonomy' => $taxonomy ] );
+							}
+							$target = SWQ_Multilingual_Relations::resolve_term( $id, $target_lang, $from );
+							if ( is_wp_error( $target ) ) {
+								return $target;
+							}
+						}
+					}
+					// Refresh source sets after a tag merge may have replaced their IDs.
+					$expected = [];
+					foreach ( $taxonomies as $taxonomy ) {
+						if ( ! pll_is_translated_taxonomy( $taxonomy ) ) {
+							continue;
+						}
+						$ids = wp_get_object_terms( $source_post_id, $taxonomy, [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ] );
+						if ( is_wp_error( $ids ) ) {
+							return $ids;
+						}
+						foreach ( $ids as $id ) {
+							$terms = SWQ_Multilingual_Relations::group( 'term', (int) $id );
+							if ( is_wp_error( $terms ) || ! isset( $terms[$target_lang] ) ) {
+								return is_wp_error( $terms ) ? $terms : new WP_Error( 'swq_ml_term_missing', 'The target term disappeared before post creation.' );
+							}
+							$expected[$taxonomy][] = $terms[$target_lang];
+						}
+					}
+					$result = parent::create_translation( $source_post_id, $target_lang, $data );
+					if ( is_wp_error( $result ) ) {
+						return $result;
+					}
+					foreach ( $expected as $taxonomy => $ids ) {
+						$actual = wp_get_object_terms( $result, $taxonomy, [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ] );
+						$ids = array_values( array_unique( $ids ) );
+						if ( is_wp_error( $actual ) || array_diff( $ids, $actual ) || array_diff( $actual, $ids ) ) {
+							return new WP_Error( 'swq_ml_post_terms_verify_failed', 'The translated post taxonomy associations are incomplete.', [ 'translated_post_id' => $result, 'taxonomy' => $taxonomy ] );
+						}
+					}
+					return $result;
+				} );
+			}
+		};
+		break;
+	}
+	return $candidates;
+}, 20 );
+
+// Keep SlyTranslate's existing ability schema, permission callback and UI/REST entry points.
+add_filter( 'wp_register_ability_args', static function ( array $args, string $name ): array {
+	if ( 'ai-translate/translate-terms' === $name && function_exists( 'PLL' ) ) {
+		$args['execute_callback'] = [ SWQ_Multilingual_Relations::class, 'bulk' ];
+		$args['output_schema']['properties']['results']['items']['properties']['error']['type'] = [ 'string', 'null' ];
+	}
+	return $args;
+}, 20, 2 );
+
+add_filter( 'rest_endpoints', static function ( array $endpoints ): array {
+	$route = '/ai-translate/v1/ai-translate/translate-terms/run';
+	if ( function_exists( 'PLL' ) && isset( $endpoints[$route] ) ) {
+		foreach ( $endpoints[$route] as &$endpoint ) {
+			if ( is_array( $endpoint ) && isset( $endpoint['callback'] ) ) {
+				$endpoint['callback'] = static function ( WP_REST_Request $request ) {
+					$input = $request->get_json_params();
+					$input = is_array( $input ) ? ( $input['input'] ?? $input ) : $request->get_param( 'input' );
+					return SWQ_Multilingual_Relations::bulk( $input );
+				};
+			}
+		}
+		unset( $endpoint );
+	}
+	return $endpoints;
+}, 20 );
+
+add_action( 'template_redirect', [ SWQ_Multilingual_Relations::class, 'redirect_deleted_tag' ], 1 );
+
+if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	// The historical maintenance tools delegate to this same implementation.
+	WP_CLI::add_command( 'swq multilingual translate-terms', static function ( $args, $options ) {
+		$input = [ 'taxonomy' => $options['taxonomy'] ?? 'post_tag', 'source_language' => $options['source'] ?? pll_default_language(), 'target_language' => $options['target'] ?? '', 'dry_run' => ! isset( $options['execute'] ) ];
+		if ( $args ) { $input['term_ids'] = array_map( 'intval', $args ); }
+		if ( isset( $options['model'] ) ) { $input['model_slug'] = $options['model']; }
+		$result = SWQ_Multilingual_Relations::bulk( $input );
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
+		if ( $result['failed'] ) { WP_CLI::halt( 1 ); }
+	} );
+	WP_CLI::add_command( 'swq multilingual merge-tags', static function ( $args, $options ) {
+		if ( count( $args ) !== 2 || ! isset( $options['target'], $options['name'] ) ) {
+			WP_CLI::error( 'Provide two tag IDs, --target and --name; optionally --preferred-zh and --plan=<preview id>.' );
+		}
+		$result = SWQ_Multilingual_Relations::preview_merge( (int) $args[0], (int) $args[1], $options['target'], $options['name'], (int) ( $options['preferred-zh'] ?? 0 ) );
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		if ( isset( $options['plan'] ) && 'already_merged' !== $result['status'] ) {
+			if ( $options['plan'] !== $result['id'] ) { WP_CLI::error( 'Preview ID differs; obtain a new preview.' ); }
+			$result = SWQ_Multilingual_Relations::execute_plan( $result );
+			if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		}
+		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
+	} );
+	WP_CLI::add_command( 'swq multilingual resume-merge', static function ( $args ) {
+		$result = SWQ_Multilingual_Relations::resume_merge( $args[0] ?? '' );
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
+	} );
+}

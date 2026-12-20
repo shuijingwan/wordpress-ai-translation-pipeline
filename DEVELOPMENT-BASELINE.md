@@ -13,3 +13,5 @@ SlyTranslate MU Plugin 后续修复必须遵守以下规则：
 截至本次收尾，默认开发文件 `sources/mu-plugins/swq-glm52-translation-tuning.php` 已恢复为生产基线 `2026.07.17.16`，基线 SHA-256 为 `965f4b90f35a9f1b02979c7d440632fef92ae158bba6b92248602d599a42b2f0`。
 
 2026-12-18 更新：当前正式维护入口为仓库根目录 `swq-ai-translation-pipeline.php`。上述 2026-07-17 开发基线属于历史快照。每次新生产部署仍须先核对实际安装文件，参见 [命名及部署记录](analysis/ai-translation-pipeline-rename-deployment.md)。
+
+2026-12-20 P0：生产 `swq-ai-translation-pipeline.php` 基线 `2026.12.18.2`，SHA-256 `16731135fa7bfebd6baee036857579ef07773b3cbc3fe353abba3e064ee84b88`。生产 SlyTranslate 插件头 `1.11.4`，`PolylangAdapter.php` SHA-256 `00cecb4ca1ed349235cd7192b396cd4a7b8bf7652b918a4ee2b103b8914bc21b`。本地候选基于这些已核实源码，未将历史未部署补丁并入。新增 MU Plugin `swq-multilingual-relations.php` 及主流水线媒体关联候选均待独立部署授权。

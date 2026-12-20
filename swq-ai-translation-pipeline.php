@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.18.2
+ * Version: 2026.12.20.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -786,7 +786,13 @@ final class SWQ_AI_Translation_Pipeline {
 			return $result;
 		}
 
-		$existing_thumbnail_id    = (int) get_post_thumbnail_id( $translated_post_id );
+		$existing_thumbnail_id = (int) get_post_thumbnail_id( $translated_post_id );
+		if ( class_exists( 'SWQ_Multilingual_Relations' ) ) {
+			$media_group = SWQ_Multilingual_Relations::group( 'post', $source_thumbnail_id );
+			if ( is_wp_error( $media_group ) ) {
+				return $media_group;
+			}
+		}
 		$known_translation_id     = function_exists( 'pll_get_post' )
 			? absint( pll_get_post( $source_thumbnail_id, $target_language ) )
 			: 0;
@@ -947,6 +953,38 @@ final class SWQ_AI_Translation_Pipeline {
 	 * @return array{attachment_id:int,created:bool,status:string}|WP_Error
 	 */
 	private static function create_polylang_media_translation(
+		int $source_attachment_id,
+		string $target_language
+	) {
+		if ( ! class_exists( 'SWQ_Multilingual_Relations' ) ) {
+			return self::create_polylang_media_translation_native( $source_attachment_id, $target_language );
+		}
+		// Attachments use the same Polylang post-translation groups as articles.
+		return SWQ_Multilingual_Relations::locked( static function () use ( $source_attachment_id, $target_language ) {
+			$before = SWQ_Multilingual_Relations::group( 'post', $source_attachment_id );
+			if ( is_wp_error( $before ) ) {
+				return $before;
+			}
+			$result = self::create_polylang_media_translation_native( $source_attachment_id, $target_language );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+			if ( isset( $before[$target_language] ) && $before[$target_language] !== (int) $result['attachment_id'] ) {
+				return new WP_Error( 'swq_featured_image_translation_relation_invalid', 'The previously linked target attachment changed during synchronization.' );
+			}
+			$expected = $before + [ $target_language => (int) $result['attachment_id'] ];
+			$saved = SWQ_Multilingual_Relations::link( 'post', $expected );
+			if ( is_wp_error( $saved ) ) {
+				return $saved;
+			}
+			if ( ! empty( $result['created'] ) ) {
+				do_action( 'swq_multilingual_relations_changed', 'post', array_values( $expected ) );
+			}
+			return $result;
+		} );
+	}
+
+	private static function create_polylang_media_translation_native(
 		int $source_attachment_id,
 		string $target_language
 	) {

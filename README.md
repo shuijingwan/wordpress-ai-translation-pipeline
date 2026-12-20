@@ -2,7 +2,7 @@
 
 ## 中文简介
 
-本仓库用于记录和维护 WordPress 中文技术文章的英文翻译流程，主要涉及：
+本仓库用于记录和维护 WordPress 中文技术文章的多语言翻译流程，当前生产支持中文及英文，主要涉及：
 
 - SlyTranslate 定制与调用流程；
 - 智谱 GLM 与 OpenAI GPT 翻译质量优化；
@@ -31,9 +31,10 @@
 
 ## 仓库结构
 
-- `swq-ai-translation-pipeline.php`：当前正式维护及部署取件来源，正式生产版本 `2026.12.18.2`，支持 GLM-5.3 和 GPT-6.2 Sol High 整篇翻译，使用统一的 `SWQ_AI_Translation_Pipeline` 类。
+- `swq-ai-translation-pipeline.php`：正式维护及部署取件来源，生产基线 `2026.12.18.2`；本地 P0 候选 `2026.12.20.1` 增加媒体翻译组完整性保护。支持 GLM-5.3 与 GPT-6.2 Sol High，使用统一的 `SWQ_AI_Translation_Pipeline` 类。
+- `swq-multilingual-relations.php`：P0 本地候选 MU Plugin，统一文章/术语语言关联、正式标签名称精确匹配、以中文为基准的全语言标签合并、可恢复日志与历史 URL 跳转。通过 SlyTranslate adapter、WordPress Abilities 和 REST 扩展接入原生流程。
 - `swq-blog-link-sanitizer-compatibility-test.php`：与独立博客链接清理插件配合的翻译流水线离线兼容性测试。链接清理插件的正式源码及独立测试由 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 维护。
-- `polylang-batch-zh-to-en-tags.php`：当前正式标签维护脚本，在 WordPress 加载前统一使用 admin 域名的对象缓存命名空间。2026-12-09 已部署，9778 个历史标签映射审计通过，新增标签端到端验收待完成。
+- `polylang-batch-zh-to-en-tags.php`：本地已退役的旧复制入口，保留安全退出提示。生产仍是 2026-12-09 的旧同步脚本，其 9778 个历史映射审计属于历史证据。P0 统一入口见下文。
 - `sources/`：分析和复现所需的源码快照；其中可能包含安装态第三方插件源码。
 - `patch/`：测试、补丁、候选实现和验证工具。
 - `archive/`：历史候选或未发布方案，不代表当前生产版本。
@@ -49,6 +50,14 @@ GPT-6.2 Sol High 的本地适配、供应商防护、接口兼容性及验收方
 正式文件的供应商无关命名调整、生产切换和验收记录见 [MU Plugin 命名及部署记录](analysis/ai-translation-pipeline-rename-deployment.md)。
 
 OpenAI 网关上游 IPv6 不可达导致的 HTTP 502 已由维护者修复；阿里云连续 12 次无鉴权模型列表请求均返回预期 HTTP 401。修复后的短文、代表性长文生产验收均已通过，故障根因、修复、实际请求、结构与语义验证及用量记录见 [GPT-6.2 Sol High 生产验收](analysis/openai-sol-production-acceptance-20261218.md)。
+
+## 多语言 P0 共享基础设施
+
+2026-12-20 本地完成 P0 改造。生产仍运行原有版本，本次未部署、未执行生产历史标签合并或实际付费翻译。使用生产 WordPress 7.2、Polylang 3.9.3、SlyTranslate 1.11.4 的只读源码，在独立 MySQL、Redis 和四语言模拟域名中验证。
+
+`swq-multilingual-relations.php` 是标签精确名称判定、语言映射及翻译组合并规则的唯一正式维护来源。现有整篇翻译组件保留其模型、正文结构保护、质量校验及草稿保存逻辑。历史合并和 URL 导出由 [tag-merge](https://github.com/shuijingwan/tag-merge) 使用共享 WP-CLI 入口与完成日志，[缓存兼容仓库](https://github.com/shuijingwan/wordpress-polylang-w3tc-cache-compat) 负责指定缓存组失效与精准 URL 清理。
+
+完整的根因、实际验证、测试环境搭建、恢复日志、部署边界及待确认事项见 [P0 工程记录](analysis/multilingual-p0-20261220.md)。
 
 ## 博客链接清理插件兼容性
 
