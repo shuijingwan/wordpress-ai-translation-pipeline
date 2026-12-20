@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.7
+ * Version: 2026.12.20.8
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -339,7 +339,23 @@ final class SWQ_Multilingual_Relations {
 		add_filter( 'pll_inserted_term_parent', $parent_filter, PHP_INT_MAX, 2 );
 		add_action( 'created_term', $observe, PHP_INT_MAX, 3 );
 		try {
-			$result = wp_insert_term( wp_slash( $name ), $taxonomy, [ 'parent' => $parent, 'description' => wp_slash( $description ) ] );
+			$args = [ 'parent' => $parent, 'description' => wp_slash( $description ) ];
+			$result = wp_insert_term( wp_slash( $name ), $taxonomy, $args );
+			if ( is_wp_error( $result ) && 'term_exists' === $result->get_error_code() ) {
+				$matches = self::exact_terms( $taxonomy, $to, self::stored_name( $name, $taxonomy ), $parent );
+				if ( is_wp_error( $matches ) || $matches ) {
+					return is_wp_error( $matches ) ? $matches : $result;
+				}
+				// Core's name check is case-insensitive. A different exact name may
+				// coexist when an unused URL slug is explicitly supplied to Core.
+				$base = sanitize_title( $name );
+				if ( '' !== $base ) {
+					$max_length = 200 - strlen( $to ) - 1;
+					$base = function_exists( 'wp_truncate_slug' ) ? wp_truncate_slug( $base, $max_length ) : _truncate_post_slug( $base, $max_length );
+					$args['slug'] = wp_unique_term_slug( $base . '-' . $to, (object) [ 'taxonomy' => $taxonomy, 'parent' => $parent, 'name' => $name ] );
+					$result = wp_insert_term( wp_slash( $name ), $taxonomy, $args );
+				}
+			}
 		} finally {
 			remove_action( 'created_term', $observe, PHP_INT_MAX );
 			remove_filter( 'pll_inserted_term_parent', $parent_filter, PHP_INT_MAX );

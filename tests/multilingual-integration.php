@@ -152,6 +152,15 @@ $s3 = term_fixture( "$prefix source foreign", 'zh' );
 $n3 = ok( SWQ_Multilingual_Relations::resolve_term( $s3, 'en', 'zh', $other_name ), 'resolve foreign name' );
 check( $n3 !== $foreign && pll_get_term_language( $foreign ) === 'de' && pll_get_term_language( $n3 ) === 'en', 'different-language same-name tag is not reused or reassigned' );
 
+// Core rejects names case-insensitively even though the business identity is exact.
+$lower = "$prefix cookie";
+$upper = "$prefix Cookie";
+$case_source = term_fixture( "$prefix case source", 'zh' );
+$case_holder = term_fixture( $lower, 'ja', 'post_tag', [ 'slug' => sanitize_title( $lower ) . '-ja' ] );
+$case_target = ok( SWQ_Multilingual_Relations::resolve_term( $case_source, 'ja', 'zh', $upper ), 'resolve different-case name with distinct URL' );
+check( $case_target !== $case_holder && get_term( $case_target )->name === $upper && get_term( $case_holder )->name === $lower && get_term( $case_target )->slug !== get_term( $case_holder )->slug, 'different-case exact names remain separate and obtain valid distinct URLs' );
+check( pll_get_term( $case_source, 'ja' ) === $case_target && ! pll_get_term( $case_holder, 'zh' ), 'case-distinct target never merges or reassigns the other group' );
+
 // Exact duplicate name across two already complete groups. B-only language survives.
 $collision = "$prefix 同名タグ";
 $az = term_fixture( "$prefix 中文 A", 'zh' ); $ae = term_fixture( "$prefix English A", 'en' );
