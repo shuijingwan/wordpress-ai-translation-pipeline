@@ -15,3 +15,5 @@ SlyTranslate MU Plugin 后续修复必须遵守以下规则：
 2026-12-18 更新：当前正式维护入口为仓库根目录 `swq-ai-translation-pipeline.php`。上述 2026-07-17 开发基线属于历史快照。每次新生产部署仍须先核对实际安装文件，参见 [命名及部署记录](analysis/ai-translation-pipeline-rename-deployment.md)。
 
 2026-12-20 P0：生产 `swq-ai-translation-pipeline.php` 基线 `2026.12.18.2`，SHA-256 `16731135fa7bfebd6baee036857579ef07773b3cbc3fe353abba3e064ee84b88`。生产 SlyTranslate 插件头 `1.11.4`，`PolylangAdapter.php` SHA-256 `00cecb4ca1ed349235cd7192b396cd4a7b8bf7652b918a4ee2b103b8914bc21b`。本地候选基于这些已核实源码，未将历史未部署补丁并入。新增 MU Plugin `swq-multilingual-relations.php` 及主流水线媒体关联候选均待独立部署授权。
+
+2026-12-20 P1：用户正式接受 P0 本地成果，允许在冻结的 P0 checkpoint `b6eeaf5d189d21174bc6f95449dd89ac1265a1d5` 上继续改造。P1 再次只读核验生产流水线 SHA-256 `16731135fa7bfebd6baee036857579ef07773b3cbc3fe353abba3e064ee84b88` 及相关原生插件字节。没有自动合并任何历史未部署归档。P1 两份共享 MU Plugin 版本 `2026.12.20.2`，配套链接清理候选与 P0 两个独立仓库 checkpoint 均待正式部署授权，详见 [P1 工程记录](analysis/multilingual-p1-20261220.md)。

@@ -44,6 +44,8 @@ namespace {
 	function wp_strip_all_tags( $text ): string { return strip_tags( $text ); }
 	function get_option( $name, $default = false ) { return 'slytranslate_model_slug' === $name ? 'glm-5.3' : $default; }
 	function get_post_status( $id ): string { return 'publish'; }
+	function current_user_can( ...$unused ): bool { return true; }
+	function get_post_field( ...$unused ): string { return ''; }
 	function shortcode_exists( string $tag ): bool { return 'gallery' === $tag; }
 	function wp_ai_client_prompt( string $prompt ): OfflineSolBuilder { return new OfflineSolBuilder( $prompt ); }
 
@@ -288,6 +290,14 @@ namespace SlyTranslate {
 	}
 	class TranslationProgressTracker {
 		public static function clear_progress( $post_id ): void {}
+		public static function clear_cancelled(): void {}
+		public static function is_cancelled(): bool { return false; }
+		public static function initialize_context( ...$unused ): void {}
+		public static function register_phase_units( ...$unused ): void {}
+		public static function mark_phase( ...$unused ): void {}
+		public static function advance_units( ...$unused ): void {}
+		public static function complete_phase( ...$unused ): void {}
+		public static function set_progress( ...$unused ): void {}
 	}
 }
 
@@ -296,25 +306,18 @@ namespace {
 	require __DIR__ . '/swq-ai-translation-pipeline.php';
 
 	function run_sol_job( string $model = 'gpt-6.2-sol', bool $translate_title = true ) {
-		$request = new class( $model, $translate_title ) {
-			public function __construct( private string $model, private bool $translate_title ) {}
-			public function get_route(): string { return '/ai-translate/v1/ai-translate/translate-content/run'; }
-			public function get_method(): string { return 'POST'; }
-			public function get_json_params(): array {
-				return [ 'input' => [ 'model_slug' => $this->model, 'post_id' => 123, 'target_language' => 'en', 'translate_title' => $this->translate_title ] ];
-			}
-		};
+
 		OfflineSolBuilder::$sent = OfflineSolBuilder::$blocked = SlyTranslate\ClientTranslationWorkflowService::$applied = [];
 		OfflineSolBuilder::$calls = 0;
-		return apply_filters( 'rest_dispatch_request', null, $request, $request->get_route(), [] );
+		return SWQ_AI_Translation_Pipeline::translate_article( [ 'model_slug' => $model, 'post_id' => 123, 'target_language' => 'en', 'translate_title' => $translate_title ] );
 	}
 
 	// Parameter compatibility and isolation.
 	$args = apply_filters( 'http_request_args', sol_args(), SOL_URL );
 	$body = json_decode( $args['body'], true );
 	check_sol( [ 'model', 'messages', 'reasoning_effort', 'max_completion_tokens', 'stream' ] === array_keys( $body ), 'only supported text completion parameters remain' );
-	check_sol( 'gpt-6.2-sol' === $body['model'] && 'high' === $body['reasoning_effort'] && false === $body['stream'], 'Sol High uses exact model and nonstreaming response' );
-	check_sol( 25000 + strlen( 'Translate this.' ) === $body['max_completion_tokens'] && 600 === $args['timeout'] && 0 === $args['redirection'], 'Sol has independent reasoning reserve and no redirects' );
+	check_sol( 'gpt-6.2-sol' === $body['model'] && 'xhigh' === $body['reasoning_effort'] && false === $body['stream'], 'Sol Extra High uses exact model and nonstreaming response' );
+	check_sol( 128000 === $body['max_completion_tokens'] && 600 === $args['timeout'] && 0 === $args['redirection'], 'Sol allows full shared reasoning/output budget and no redirects' );
 	$long = sol_args( 'gpt-6.2-sol', str_repeat( '文', 150000 ) );
 	$long['timeout'] = 900;
 	$long['body'] = json_decode( $long['body'], true );
@@ -335,7 +338,7 @@ namespace {
 	$get = sol_args();
 	$get['method'] = 'GET';
 	check_sol( $get === apply_filters( 'http_request_args', $get, SOL_URL ), 'GET untouched' );
-	check_sol( null === run_sol_job( 'gpt-6.2-sol-preview' ), 'near-match model bypasses custom REST workflow' );
+	check_sol( is_wp_error( run_sol_job( 'gpt-6.2-sol-preview' ) ), 'other explicit models enter shared workflow; empty fixture fails before generation' );
 
 	foreach ( [
 		'truncated' => sol_response( 'Partial', 'length' ),
@@ -458,7 +461,7 @@ namespace {
 			$expected = str_replace( '</p><!-- /wp:paragraph -->', "</p>\n<!-- /wp:paragraph -->", $expected );
 			check_sol( $expected === $package['content'], 'complete body restored with exact code, links, affiliate parameters, shortcode, Plaintext, alt and paragraph reflow' );
 			check_sol( ! preg_match( '/SWQ[A-Z]+\d*END/', $package['content'] ) && str_contains( $body_requests[0]['body']['messages'][0]['content'], 'SWQPARARUNSTART' ), 'actual prompt uses protected payload and no internal tokens reach apply' );
-			check_sol( 128000 === $body_requests[0]['body']['max_completion_tokens'] && 'high' === $body_requests[0]['body']['reasoning_effort'], 'real runtime path tunes whole article budget and reasoning effort' );
+			check_sol( 128000 === $body_requests[0]['body']['max_completion_tokens'] && 'xhigh' === $body_requests[0]['body']['reasoning_effort'], 'real runtime path tunes whole article budget and reasoning effort' );
 		} else {
 			check_sol( [] === $applied, "$mode never reaches apply" );
 			if ( str_starts_with( $mode, 'field-' ) ) {
@@ -550,7 +553,7 @@ namespace {
 		&& ! isset( $glm_requests[2]['body']['max_completion_tokens'] ), 'mixed-model process retains GLM-specific budget and tuning' );
 	SlyTranslate\ClientTranslationWorkflowService::$units[] = [ 'id' => 'other-content', 'field' => 'content', 'source' => 'Other content' ];
 	$result = run_sol_job();
-	check_sol( 'swq_openai_content_unit_count_invalid' === $result->get_error_code() && [] === OfflineSolBuilder::$sent, 'multiple article units fail before any generation' );
+	check_sol( 'swq_full_article_content_unit_count_invalid' === $result->get_error_code() && [] === OfflineSolBuilder::$sent, 'multiple article units fail before any generation' );
 
 	echo "ALL OPENAI SOL TESTS PASSED\n";
 }

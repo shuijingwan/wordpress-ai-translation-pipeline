@@ -30,6 +30,8 @@ $persist_update_result = true;
 $events = [];
 
 function add_filter(): void {}
+function wp_slash( $value ) { return $value; }
+function metadata_exists( $type, $id, $key ): bool { return array_key_exists( $key, $GLOBALS['meta'][$id] ?? [] ); }
 function wp_json_encode( $value, int $flags = 0 ) { return json_encode( $value, $flags ); }
 function absint( $value ): int { return abs( (int) $value ); }
 function is_wp_error( $value ): bool { return $value instanceof WP_Error; }
@@ -316,19 +318,19 @@ $test( 'title is fallback when image is absent', static function () use ($reset,
 	$sync->invoke( null, 10, 11, 'en', '<p>No image</p>', 'Title &amp; More' );
 	return 'Title & More' === $meta[500]['_wp_attachment_image_alt'];
 } );
-$test( 'old attachment alt is overwritten from content', static function () use ($reset, $source, $sync): bool {
+$test( 'existing attachment alt is preserved despite translated content', static function () use ($reset, $source, $sync): bool {
 	global $thumbnail_ids, $post_types, $translations, $languages, $meta;
 	$reset(); $source();
 	$post_types[21] = 'attachment'; $languages[21] = 'en'; $translations[20]['en'] = 21; $thumbnail_ids[11] = 21; $meta[21]['_wp_attachment_image_alt'] = 'AutoPoly';
 	$sync->invoke( null, 10, 11, 'en', '<img class="wp-image-20" alt="Fresh">', 'Title' );
-	return 'Fresh' === $meta[21]['_wp_attachment_image_alt'];
+	return 'AutoPoly' === $meta[21]['_wp_attachment_image_alt'];
 } );
-$test( 'old attachment alt is overwritten from title', static function () use ($reset, $source, $sync): bool {
+$test( 'existing attachment alt is preserved despite translated title', static function () use ($reset, $source, $sync): bool {
 	global $thumbnail_ids, $post_types, $translations, $languages, $meta;
 	$reset(); $source();
 	$post_types[21] = 'attachment'; $languages[21] = 'en'; $translations[20]['en'] = 21; $thumbnail_ids[11] = 21; $meta[21]['_wp_attachment_image_alt'] = 'AutoPoly';
 	$sync->invoke( null, 10, 11, 'en', '', 'Fresh title' );
-	return 'Fresh title' === $meta[21]['_wp_attachment_image_alt'];
+	return 'AutoPoly' === $meta[21]['_wp_attachment_image_alt'];
 } );
 $test( 'existing alt stays when content and title are empty', static function () use ($reset, $source, $sync): bool {
 	global $thumbnail_ids, $post_types, $translations, $languages, $meta;

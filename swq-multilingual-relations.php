@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.1
+ * Version: 2026.12.20.2
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -277,12 +277,15 @@ final class SWQ_Multilingual_Relations {
 	}
 
 	/** The existing SlyTranslate runtime supplies model selection, prompting and validation. */
-	private static function translate( string $text, string $to, string $from, string $hint ) {
+	private static function translate( string $text, string $to, string $from, string $hint, string $field ) {
 		$fixed = apply_filters( 'swq_ml_term_translation', null, $text, $to, $from, $hint );
 		if ( null !== $fixed ) {
 			return $fixed;
 		}
-		return \SlyTranslate\TranslationRuntime::translate_text( $text, $to, $from, $hint );
+		if ( ! class_exists( 'SWQ_AI_Translation_Pipeline' ) ) {
+			return new WP_Error( 'swq_ml_pipeline_required', 'Install the matching AI translation pipeline to translate new terms.' );
+		}
+		return SWQ_AI_Translation_Pipeline::translate_auxiliary( $text, $to, $from, $field, $hint );
 	}
 
 	private static function term( int $id, string $taxonomy = '' ) {
@@ -404,12 +407,12 @@ final class SWQ_Multilingual_Relations {
 				if ( null !== $translated_name && $existing->name !== self::stored_name( $translated_name, $term->taxonomy ) ) {
 					return new WP_Error( 'swq_ml_existing_name_mismatch', 'The linked target name differs from the supplied formal translation; review the historical term before changing it.', [ 'source_id' => $id, 'target_id' => $existing->term_id ] );
 				}
-				return $group[$to];
+				return self::resolve_series_membership( $term, $group[$to], $from, $to );
 			}
 			if ( ! current_user_can( get_taxonomy( $term->taxonomy )->cap->manage_terms ) ) {
 				return new WP_Error( 'swq_ml_term_forbidden', 'The current user cannot manage translated terms.' );
 			}
-			$name = $translated_name ?? self::translate( $term->name, $to, $from, 'This is a taxonomy term name. Translate it concisely and return only the translated name.' );
+			$name = $translated_name ?? self::translate( $term->name, $to, $from, 'This is a taxonomy term name. Translate it concisely and return only the translated name.', $term->taxonomy );
 			if ( is_wp_error( $name ) ) {
 				return $name;
 			}
@@ -428,7 +431,7 @@ final class SWQ_Multilingual_Relations {
 			if ( ! $matches ) {
 				$description = '';
 				if ( '' !== trim( $term->description ) ) {
-					$description = self::translate( $term->description, $to, $from, '' );
+					$description = self::translate( $term->description, $to, $from, '', $term->taxonomy . '_description' );
 					if ( is_wp_error( $description ) ) {
 						return $description;
 					}
@@ -467,8 +470,68 @@ final class SWQ_Multilingual_Relations {
 			}
 			$id = self::canonical_term( $id );
 			$group = self::group( 'term', $id );
-			return is_wp_error( $group ) ? $group : ( $group[$to] ?? new WP_Error( 'swq_ml_group_verify_failed', 'Target term is missing after resolution.' ) );
+			if ( is_wp_error( $group ) || ! isset( $group[$to] ) ) {
+				return is_wp_error( $group ) ? $group : new WP_Error( 'swq_ml_group_verify_failed', 'Target term is missing after resolution.' );
+			}
+			return self::resolve_series_membership( $term, $group[$to], $from, $to );
 		} );
+	}
+
+	/** PublishPress Series stores series categories on a private grouping post, not on articles. */
+	private static function resolve_series_membership( WP_Term $source, int $target, string $from, string $to ) {
+		if ( ! function_exists( 'ppseries_get_series_slug' ) || ! function_exists( 'orgseries_group_id' )
+			|| $source->taxonomy !== ppseries_get_series_slug() || ! pll_is_translated_taxonomy( 'series_group' ) ) {
+			return $target;
+		}
+		$source_group = orgseries_group_id( $source->term_id, false );
+		if ( ! $source_group ) {
+			return $target;
+		}
+		$args = [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ];
+		$source_ids = wp_get_object_terms( $source_group, 'series_group', $args );
+		if ( is_wp_error( $source_ids ) || ! $source_ids ) {
+			return is_wp_error( $source_ids ) ? $source_ids : $target;
+		}
+		$mapped = [];
+		foreach ( $source_ids as $id ) {
+			$translated = self::resolve_term( (int) $id, $to, $from );
+			if ( is_wp_error( $translated ) ) {
+				return $translated;
+			}
+			$mapped[] = $translated;
+		}
+		$group = orgseries_group_id( $target, false );
+		if ( ! $group && current_user_can( get_taxonomy( 'series_group' )->cap->assign_terms ) ) {
+			$group = orgseries_group_id( $target );
+		}
+		if ( ! $group || 'series_grouping' !== get_post_type( $group ) ) {
+			return new WP_Error( 'swq_ml_series_group_missing', 'PublishPress could not resolve the target series grouping post.' );
+		}
+		// Preserve any target-language categories already assigned by an editor.
+		$existing = wp_get_object_terms( $group, 'series_group', $args );
+		if ( is_wp_error( $existing ) ) {
+			return $existing;
+		}
+		foreach ( $existing as $category ) {
+			if ( $to !== self::language( 'term', (int) $category ) ) {
+				return new WP_Error( 'swq_ml_series_group_language_conflict', 'An existing target series category is assigned to another language.', [ 'series_id' => $target, 'category_id' => $category ] );
+			}
+		}
+		$missing = array_diff( $mapped, $existing );
+		if ( $missing ) {
+			if ( ! current_user_can( get_taxonomy( 'series_group' )->cap->assign_terms ) ) {
+				return new WP_Error( 'swq_ml_series_group_forbidden', 'The current user cannot assign series categories.' );
+			}
+			$assigned = wp_add_object_terms( $group, array_values( $missing ), 'series_group' );
+			if ( is_wp_error( $assigned ) ) {
+				return $assigned;
+			}
+		}
+		$actual = wp_get_object_terms( $group, 'series_group', $args );
+		if ( is_wp_error( $actual ) || array_diff( array_merge( $existing, $mapped ), $actual ) ) {
+			return is_wp_error( $actual ) ? $actual : new WP_Error( 'swq_ml_series_group_verify_failed', 'Target series categories did not retain all expected members.' );
+		}
+		return $target;
 	}
 
 	private static function post_tags( int $post_id ) {
@@ -1023,6 +1086,7 @@ add_filter( 'slytranslate_adapter_candidates', static function ( $candidates ) {
 							$expected[$taxonomy][] = $terms[$target_lang];
 						}
 					}
+					$data['meta'] = apply_filters( 'swq_ml_validated_translation_meta', (array) ( $data['meta'] ?? [] ), $source_post_id, $target_lang );
 					$result = parent::create_translation( $source_post_id, $target_lang, $data );
 					if ( is_wp_error( $result ) ) {
 						return $result;

@@ -31,8 +31,8 @@
 
 ## 仓库结构
 
-- `swq-ai-translation-pipeline.php`：正式维护及部署取件来源，生产基线 `2026.12.18.2`；本地 P0 候选 `2026.12.20.1` 增加媒体翻译组完整性保护。支持 GLM-5.3 与 GPT-6.2 Sol High，使用统一的 `SWQ_AI_Translation_Pipeline` 类。
-- `swq-multilingual-relations.php`：P0 本地候选 MU Plugin，统一文章/术语语言关联、正式标签名称精确匹配、以中文为基准的全语言标签合并、可恢复日志与历史 URL 跳转。通过 SlyTranslate adapter、WordPress Abilities 和 REST 扩展接入原生流程。
+- `swq-ai-translation-pipeline.php`：正式维护及部署取件来源，生产基线 `2026.12.18.2`；本地 P1 候选 `2026.12.20.2` 基于已冻结的 P0，统一正常文章翻译入口、目标语言写作规则与 GPT-6.2 Sol Extra High 请求；保留其他已配置模型的适配。
+- `swq-multilingual-relations.php`：P0/P1 本地候选 MU Plugin，统一文章/术语语言关联、正式标签名称精确匹配、以中文为基准的全语言标签合并、可恢复日志、历史 URL 跳转与系列分组关联。通过 SlyTranslate adapter、WordPress Abilities 和 REST 扩展接入原生流程。
 - `swq-blog-link-sanitizer-compatibility-test.php`：与独立博客链接清理插件配合的翻译流水线离线兼容性测试。链接清理插件的正式源码及独立测试由 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 维护。
 - `polylang-batch-zh-to-en-tags.php`：本地已退役的旧复制入口，保留安全退出提示。生产仍是 2026-12-09 的旧同步脚本，其 9778 个历史映射审计属于历史证据。P0 统一入口见下文。
 - `sources/`：分析和复现所需的源码快照；其中可能包含安装态第三方插件源码。
@@ -59,11 +59,19 @@ OpenAI 网关上游 IPv6 不可达导致的 HTTP 502 已由维护者修复；阿
 
 完整的根因、实际验证、测试环境搭建、恢复日志、部署边界及待确认事项见 [P0 工程记录](analysis/multilingual-p0-20261220.md)。
 
+## 多语言 P1 翻译流水线
+
+2026-12-20 本地 P0 checkpoint `b6eeaf5d189d21174bc6f95449dd89ac1265a1d5` 冻结后，P1 将正常 REST、WP Abilities、手动操作、原生后台队列及自动发布的 worker 收敛到保护整篇内容的正式流水线。原生 SlyTranslate 队列调度、状态、取消、ClientTranslationWorkflowService 以及 P0 的 Polylang adapter 扩展继续承担各自职责。
+
+OpenAI 正式翻译模型 `gpt-6.2-sol` 使用 Chat Completions 的 `reasoning_effort=xhigh`，统一完整 128,000 completion token 额度及至少 600 秒 HTTP 超时。旧 Sol High 记录属于历史生产验收。常规字段、术语、系列、媒体及配置型 SEO 数据使用同一请求策略。其他显式模型继续走原有供应商适配。英文规则保留；日语加入专项写作规则和保守的原文直通检测，其他目标语言使用通用规则。
+
+P1 配套链接清理插件采用明确的已验证正文保留过滤器，本地依赖提交为 `560ae59d4467ffc751d5ac9354cf11977b5a760b`。P0 的 tag-merge 与缓存兼容 checkpoint 仍为配套版本。完整真实 WordPress、Connector、Polylang、WP-Cron、W3TC 隔离测试及生产只读哈希证据见 [P1 工程记录](analysis/multilingual-p1-20261220.md)。生产未部署，真实付费模型与日语内容质量验收须另行授权。
+
 ## 博客链接清理插件兼容性
 
 博客链接清理 MU Plugin 的正式源码、独立测试、安装说明和生产部署记录已迁至公开的 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 仓库。独立仓库初始提交为 [2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3](https://github.com/shuijingwan/wordpress-blog-link-sanitizer/commit/2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3)。源自本仓库的原始提交为 [b578ca7c409ace38b4a2307eb93efe10856aa5fd](https://github.com/shuijingwan/wordpress-ai-translation-pipeline/commit/b578ca7c409ace38b4a2307eb93efe10856aa5fd)。正式插件版本仍为 `2026.12.19.1`，原提交、独立仓库远端及只读核验的生产文件 SHA-256 均为 `069b7e83545d2790292abb730fb595df8fb7d71d7d0fd564ffe71152684144d8`。本次仓库归属调整未执行生产部署。
 
-清理插件通过 `doing_filter( 'rest_dispatch_request' )` 保留自定义调度覆盖流程的精确正文保存语义。正常保存后的源文包含已清理的链接，翻译继承这些链接。历史源文未经正常保存即发起翻译时，其链接由原有保护和 `persist_exact_post_content()` 按验证结果逐字保存。译文日后经正常编辑保存时也会清理。现有 URL 校验、Gutenberg 签名、SHA-256 验证、模型请求、Polylang 关联和自动翻译循环防护由本仓库正式翻译插件沿用现有逻辑。两个插件各自独立运行。
+历史生产版本通过 `doing_filter( 'rest_dispatch_request' )` 保留自定义调度覆盖流程的精确正文保存语义。P1 候选还通过 `swq_blog_link_sanitizer_preserve_translation` 过滤器在各正式入口精确保存已验证正文。正常编辑保存继续由独立插件处理。正常保存后的源文包含已清理的链接，翻译继承这些链接。历史源文未经正常保存即发起翻译时，其链接由原有保护和 `persist_exact_post_content()` 按验证结果逐字保存。译文日后经正常编辑保存时也会清理。现有 URL 校验、Gutenberg 签名、SHA-256 验证、模型请求、Polylang 关联和自动翻译循环防护由本仓库正式翻译插件沿用现有逻辑。两个插件各自独立运行。
 
 使用本地 WordPress 6.9+ 源码及对应 `wp-content/plugins/slytranslate/inc/` 适配器源码，并显式指定独立仓库中的本地插件文件路径，运行兼容性测试：
 

@@ -30,6 +30,8 @@ namespace {
 	function is_wp_error( $value ): bool { return $value instanceof WP_Error; }
 	function sanitize_text_field( $value ): string { return trim( strip_tags( (string) $value ) ); }
 	function sanitize_key( $value ): string { return preg_replace( '/[^a-z0-9_-]/', '', strtolower( (string) $value ) ); }
+	function current_user_can( ...$unused ): bool { return true; }
+	function get_option( $key, $default = false ) { return 'slytranslate_model_slug' === $key ? 'gpt-6.2-sol' : $default; }
 	function absint( $value ): int { return abs( (int) $value ); }
 	function __( $text, $domain = null ): string { return (string) $text; }
 	function wp_strip_all_tags( $text ): string { return strip_tags( $text ); }
@@ -42,6 +44,17 @@ namespace {
 }
 
 namespace SlyTranslate {
+	class TranslationProgressTracker {
+		public static function clear_progress( ...$unused ): void {}
+		public static function clear_cancelled(): void {}
+		public static function is_cancelled(): bool { return false; }
+		public static function initialize_context( ...$unused ): void {}
+		public static function register_phase_units( ...$unused ): void {}
+		public static function mark_phase( ...$unused ): void {}
+		public static function advance_units( ...$unused ): void {}
+		public static function complete_phase( ...$unused ): void {}
+		public static function set_progress( ...$unused ): void {}
+	}
 	class ClientTranslationWorkflowService {
 		public static int $prepare_count = 0;
 		public static array $applied = [];
@@ -51,7 +64,7 @@ namespace SlyTranslate {
 			if ( ! GLM53_WORKFLOW_FIXTURE ) {
 				return new \WP_Error( 'offline_prepare_checkpoint', 'Stopped before translation.' );
 			}
-			return [ 'units' => [ [ 'id' => 'content', 'field' => 'content', 'source' => self::$source ] ] ];
+			return [ 'source_post_id' => $input['source_post_id'], 'target_language' => 'en', 'source_language' => 'zh', 'source_hash' => 'fixture', 'units' => [ [ 'id' => 'content', 'field' => 'content', 'source' => self::$source ] ] ];
 		}
 		public static function apply_single( $input ) {
 			self::$applied[] = $input;
@@ -63,6 +76,7 @@ namespace SlyTranslate {
 		class TranslationRuntime {
 			public static string $mode = 'stop';
 			public static int $sent = 0;
+			public static function normalize_requested_model_slug( $model ): string { return trim( (string) $model ); }
 			public static function with_model_slug_override( $input, $callback ) { return $callback(); }
 			public static function should_skip_html_tag_validation(): bool { return false; }
 			public static function translate_text_raw( $text, ...$unused ) {
@@ -124,13 +138,7 @@ namespace {
 		] ) ];
 	}
 	function rest53( string $model ) {
-		$request = new class( $model ) {
-			public function __construct( private string $model ) {}
-			public function get_route(): string { return '/ai-translate/v1/ai-translate/translate-content/run'; }
-			public function get_method(): string { return 'POST'; }
-			public function get_json_params(): array { return [ 'model_slug' => $this->model, 'post_id' => 1, 'target_language' => 'en' ]; }
-		};
-		return SWQ_AI_Translation_Pipeline::intercept_translate_content( null, $request, $request->get_route(), [] );
+		return SWQ_AI_Translation_Pipeline::translate_article( [ 'model_slug' => $model, 'post_id' => 1, 'target_language' => 'en' ] );
 	}
 
 	if ( GLM53_WORKFLOW_FIXTURE ) {
@@ -171,7 +179,7 @@ namespace {
 	foreach ( [ 'glm-5.2', 'GLM-5.2', 'glm-5.3-flash', 'GLM-5.3-FlashX', 'glm-5.30', 'prefix-glm-5.3', 'glm-5.3-preview', '' ] as $model ) {
 		$args = request_args( $model );
 		check53( $args === apply_filters( 'http_request_args', $args, $url ), "$model is not tuned" );
-		check53( null === rest53( $model ), "$model bypasses the custom REST workflow" );
+		check53( 'offline_prepare_checkpoint' === rest53( $model )->get_error_code(), "$model uses the common protected REST workflow" );
 		$response = completion_response( 'length' );
 		check53( $response === apply_filters( 'http_response', $response, $args, $url ), "$model response is untouched" );
 		state53( true );

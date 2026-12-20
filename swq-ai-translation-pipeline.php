@@ -1,27 +1,26 @@
 <?php
 /**
  * Plugin Name: SWQ AI Translation Pipeline
- * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.1
+ * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
+ * Version: 2026.12.20.2
  */
 
 defined( 'ABSPATH' ) || exit;
 
 final class SWQ_AI_Translation_Pipeline {
 
-	private const REST_ROUTE = '/ai-translate/v1/ai-translate/translate-content/run';
 	private const MODEL_MARKER = 'glm-5.3';
 	private const OPENAI_MODEL = 'gpt-6.2-sol';
 	private const OPENAI_CHAT_ENDPOINT = 'https://openai-api.shuijingwanwq.com:8443/v1/chat/completions';
 	private const OPENAI_MAX_COMPLETION_TOKENS = 128000;
-	private const OPENAI_REASONING_RESERVE = 25000;
-	private const OPENAI_URL_RULE = 'Copy all original URLs and their query strings exactly, including existing affiliate and tracking parameters. Never add, remove, rewrite or reorder URL parameters. Never inject utm_source=chatgpt.com or any other new tracking parameter.';
+	private const OPENAI_REASONING_EFFORT = 'xhigh';
+	private const URL_RULE = 'Copy all original URLs and their query strings exactly, including existing affiliate and tracking parameters. Never add, remove, rewrite or reorder URL parameters. Never inject utm_source=chatgpt.com or any other new tracking parameter.';
 	private const NORMAL_MIN_OUTPUT_TOKENS = 65536;
 	private const FULL_ARTICLE_MAX_OUTPUT_TOKENS = 131072;
 	private const FULL_ARTICLE_TIMEOUT = 600;
 	private const FULL_ARTICLE_RUNAWAY_OUTPUT_RATIO = 6.0;
 	private const TRACE_FILE = '/tmp/swq-glm53-execution-trace.jsonl';
-	private const PROMPT_POLICY_VERSION = '2026-07-30-v13';
+	private const PROMPT_POLICY_VERSION = '2026-12-20-v14';
 	private const TRANSLATION_TAIL_GUARD = 'SWQTRANSLATIONTAILGUARDEND';
 	private const PROTECTED_TOKEN_REGEX = '/SWQ(?:BLOCK|INLINE|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)\d{6}END/';
 	private const PROTECTED_TOKEN_LIKE_REGEX = '/SWQ(?:BLOCK|INLINE|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)\d+END/';
@@ -36,13 +35,21 @@ final class SWQ_AI_Translation_Pipeline {
 		'max_tokens'      => 0,
 	];
 	private static string $selected_model = self::MODEL_MARKER;
+	private static bool $featured_media_creation = false;
+	private static array $featured_media_errors = [];
+	private static string $queue_option = '';
+	private static array $translation_context = [];
+	private static bool $native_meta_translation = false;
 
 	public static function boot(): void {
 		add_filter( 'http_request_args', [ self::class, 'tune_model_request' ], PHP_INT_MAX - 10, 2 );
 		// Run before SlyTranslate's priority-1 reasoning-only content promotion.
 		add_filter( 'http_response', [ self::class, 'guard_model_response' ], 0, 3 );
 		add_filter( 'pre_http_request', [ self::class, 'guard_full_article_request' ], PHP_INT_MAX, 3 );
-		add_filter( 'rest_dispatch_request', [ self::class, 'intercept_translate_content' ], PHP_INT_MAX, 4 );
+		add_filter( 'wp_register_ability_args', [ self::class, 'register_translation_ability' ], 20, 2 );
+		add_filter( 'rest_endpoints', [ self::class, 'register_translation_routes' ], 20 );
+		add_filter( 'slytranslate_default_model_slug', static fn() => self::OPENAI_MODEL, 20 );
+		add_filter( 'plugins_loaded', [ self::class, 'replace_native_handlers' ], PHP_INT_MAX );
 	}
 
 	public static function tune_model_request( array $args, string $url ): array {
@@ -121,13 +128,13 @@ final class SWQ_AI_Translation_Pipeline {
 			return $args;
 		}
 
-		$budget = self::openai_completion_budget( $body );
+		$budget = self::OPENAI_MAX_COMPLETION_TOKENS;
 		// Send only the parameters needed for a single, plain-text completion.
 		// This also removes SDK sampling options and provider-specific extensions.
 		$body = [
 			'model'                 => self::OPENAI_MODEL,
 			'messages'              => $body['messages'] ?? [],
-			'reasoning_effort'      => 'high',
+			'reasoning_effort'      => self::OPENAI_REASONING_EFFORT,
 			'max_completion_tokens' => $budget,
 			'stream'                => false,
 		];
@@ -141,14 +148,6 @@ final class SWQ_AI_Translation_Pipeline {
 		return $args;
 	}
 
-	private static function openai_completion_budget( array $body ): int {
-		// Reserve reasoning space plus one token per message character as a
-		// conservative starting estimate for visible text. Cap at Sol's own limit.
-		return min(
-			self::OPENAI_MAX_COMPLETION_TOKENS,
-			self::OPENAI_REASONING_RESERVE + self::request_message_text_chars( $body )
-		);
-	}
 
 	/**
 	 * Reject incomplete answers before any runtime can promote reasoning_content
@@ -233,6 +232,7 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( self::OPENAI_MODEL !== ( $decoded['model'] ?? null ) ) {
 			return new WP_Error( 'swq_openai_response_model_mismatch', 'The response did not identify GPT-6.2 Sol as its model.' );
 		}
+		self::record_openai_usage( $decoded );
 		$choice = $decoded['choices'][0];
 		$message = $choice['message'] ?? null;
 		$finish = $choice['finish_reason'] ?? null;
@@ -285,27 +285,22 @@ final class SWQ_AI_Translation_Pipeline {
 		// all generation attempts (including other connector protocols) must pass
 		// this guard before any provider sees the article.
 		$method = strtoupper( (string) ( $parsed_args['method'] ?? 'GET' ) );
-		if ( ! self::$state['active'] || in_array( $method, [ 'GET', 'HEAD' ], true ) ) {
+		if ( ( ! self::$state['active'] && ! self::$native_meta_translation ) || in_array( $method, [ 'GET', 'HEAD' ], true ) ) {
 			return $preempt;
 		}
 
-		self::$state['request_count']++;
-		self::trace_event(
-			'full_article_request_counted',
-			[ 'request_count' => self::$state['request_count'] ]
-		);
 		$body = self::decode_request_body( $parsed_args['body'] ?? '' );
 		$model = is_string( $body['model'] ?? null ) ? strtolower( trim( $body['model'] ) ) : '';
-		self::$state['request_model'] = $model;
-
-		if ( self::$state['request_count'] > 1 ) {
-			return new WP_Error(
-				'swq_full_article_second_request_blocked',
-				'Each raw translation allows exactly one model request. A retry or fallback request was blocked.'
-			);
+		if ( self::$state['active'] ) {
+			self::$state['request_count']++;
+			self::$state['request_model'] = $model;
+			self::trace_event( 'full_article_request_counted', [ 'request_count' => self::$state['request_count'] ] );
+			if ( self::$state['request_count'] > 1 ) {
+				return new WP_Error( 'swq_full_article_second_request_blocked', 'Each raw translation allows exactly one model request. A retry or fallback request was blocked.' );
+			}
 		}
 
-		if ( self::$selected_model !== $model ) {
+		if ( self::$selected_model !== $model && ( self::is_glm53_model( self::$selected_model ) || self::is_openai_model( self::$selected_model ) || '' !== $model ) ) {
 			return new WP_Error(
 				'swq_full_article_request_model_mismatch',
 				sprintf(
@@ -317,7 +312,7 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 
 		$openai = self::OPENAI_MODEL === self::$selected_model;
-		if ( 'POST' !== $method || ( $openai ? self::OPENAI_CHAT_ENDPOINT !== $url : ! self::is_zhipu_chat_endpoint( $url ) ) ) {
+		if ( 'POST' !== $method || ( $openai && self::OPENAI_CHAT_ENDPOINT !== $url ) || ( self::is_glm53_model( self::$selected_model ) && ! self::is_zhipu_chat_endpoint( $url ) ) ) {
 			return new WP_Error(
 				'swq_full_article_request_provider_mismatch',
 				'The actual translation endpoint does not match the selected model provider.'
@@ -325,8 +320,8 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 		if ( $openai ) {
 			$budget = $body['max_completion_tokens'] ?? null;
-			if ( self::OPENAI_MODEL !== ( $body['model'] ?? null ) || 'high' !== ( $body['reasoning_effort'] ?? null )
-				|| false !== ( $body['stream'] ?? null ) || self::openai_completion_budget( $body ) !== $budget
+			if ( self::OPENAI_MODEL !== ( $body['model'] ?? null ) || self::OPENAI_REASONING_EFFORT !== ( $body['reasoning_effort'] ?? null )
+				|| false !== ( $body['stream'] ?? null ) || self::OPENAI_MAX_COMPLETION_TOKENS !== $budget
 				|| 0 !== ( $parsed_args['redirection'] ?? null ) || ! is_array( $body['messages'] ?? null )
 				|| (float) ( $parsed_args['timeout'] ?? 0 ) < self::FULL_ARTICLE_TIMEOUT
 				|| self::request_message_text_chars( $body ) < 1
@@ -336,111 +331,454 @@ final class SWQ_AI_Translation_Pipeline {
 			if ( false !== $preempt ) {
 				return is_wp_error( $preempt ) ? $preempt : new WP_Error( 'swq_openai_request_preempted', 'GPT-6.2 Sol request was preempted before transport.' );
 			}
-			self::$state['max_tokens'] = $budget;
+			if ( self::$state['active'] ) {
+				self::$state['max_tokens'] = $budget;
+			}
 		}
-		self::$state['request_allowed'] = true;
+		if ( self::$state['active'] ) {
+			self::$state['request_allowed'] = true;
+		}
 
 		return $preempt;
 	}
 
-	public static function intercept_translate_content( $dispatch_result, $request, string $route, array $handler ) {
-		unset( $handler );
 
-		if ( self::REST_ROUTE !== $route ) {
-			return $dispatch_result;
+	private static function with_translation_model( array $input, callable $callback ) {
+		$model = SlyTranslate\TranslationRuntime::normalize_requested_model_slug( $input['model_slug'] ?? '' );
+		if ( '' === $model ) {
+			$model = (string) ( SlyTranslate\TranslationRuntime::get_runtime_context()['model_slug'] ?? '' );
 		}
-
-		self::reset_trace();
-		self::trace_event(
-			'rest_route_seen',
-			[
-				'route'         => $route,
-				'method'        => is_object( $request ) && method_exists( $request, 'get_method' )
-					? (string) $request->get_method()
-					: '',
-				'response_type' => self::value_type( $dispatch_result ),
-			]
-		);
-
-		if ( null !== $dispatch_result ) {
-			self::trace_event( 'rest_bypassed', [ 'reason' => 'dispatch_result_already_set' ] );
-			return $dispatch_result;
+		if ( '' === $model ) {
+			$model = self::OPENAI_MODEL;
 		}
-
-		if ( ! is_object( $request ) || ! method_exists( $request, 'get_route' ) ) {
-			self::trace_event( 'rest_bypassed', [ 'reason' => 'invalid_request_object' ] );
-			return $dispatch_result;
-		}
-
-		if ( method_exists( $request, 'get_method' ) && 'POST' !== strtoupper( (string) $request->get_method() ) ) {
-			self::trace_event( 'rest_bypassed', [ 'reason' => 'not_post' ] );
-			return $dispatch_result;
-		}
-
-		$input = self::get_rest_input( $request );
-		$model_slug = isset( $input['model_slug'] ) && is_string( $input['model_slug'] )
-			? trim( sanitize_text_field( $input['model_slug'] ) )
-			: '';
-
-		self::trace_event(
-			'rest_input_resolved',
-			[
-				'model_slug'       => $model_slug,
-				'post_id'          => isset( $input['post_id'] ) ? absint( $input['post_id'] ) : 0,
-				'target_language'  => (string) ( $input['target_language'] ?? '' ),
-				'overwrite'        => ! empty( $input['overwrite'] ),
-				'translate_title'  => ! array_key_exists( 'translate_title', $input ) || ! empty( $input['translate_title'] ),
-				'input_keys'       => array_values( array_keys( $input ) ),
-			]
-		);
-
-		if ( ! self::is_glm53_model( $model_slug ) && ! self::is_openai_model( $model_slug ) ) {
-			self::trace_event( 'rest_bypassed', [ 'reason' => 'model_slug_not_supported' ] );
-			return $dispatch_result;
-		}
-
-		if (
-			! class_exists( 'SlyTranslate\\TranslationRuntime' )
-			|| ! class_exists( 'SlyTranslate\\ClientTranslationWorkflowService' )
-		) {
-			self::trace_event( 'rest_failed', [ 'reason' => 'dependencies_unavailable' ] );
-			return new WP_Error(
-				'swq_full_article_slytranslate_unavailable',
-				'SlyTranslate full-article dependencies are unavailable.'
-			);
-		}
-
-		self::trace_event( 'rest_intercept_entered' );
-
-		$previous_model = self::$selected_model;
-		self::$selected_model = strtolower( trim( $model_slug ) );
+		$previous = self::$selected_model;
+		$model = self::is_openai_model( $model ) ? self::OPENAI_MODEL : $model;
+		self::$selected_model = strtolower( trim( $model ) );
 		try {
-			$result = SlyTranslate\TranslationRuntime::with_model_slug_override(
-				[ 'model_slug' => self::OPENAI_MODEL === self::$selected_model ? self::OPENAI_MODEL : $model_slug ],
-				static fn() => self::run_full_article_job( $input )
-			);
-
-			self::trace_event(
-				'rest_intercept_returned',
-				[
-					'result_type' => self::value_type( $result ),
-					'error_code'  => is_wp_error( $result ) ? $result->get_error_code() : null,
-				]
-			);
-
-			return $result;
-		} catch ( Throwable $throwable ) {
-			self::trace_event(
-				'rest_intercept_threw',
-				[
-					'exception_class' => get_class( $throwable ),
-					'message'         => $throwable->getMessage(),
-				]
-			);
-			throw $throwable;
+			return SlyTranslate\TranslationRuntime::with_model_slug_override( [ 'model_slug' => $model ], $callback );
 		} finally {
-			self::$selected_model = $previous_model;
+			self::$selected_model = $previous;
 		}
+	}
+
+	public static function translate_article( $input ) {
+		$input = is_array( $input ) ? $input : [];
+		$post_id = absint( $input['post_id'] ?? 0 );
+		if ( $post_id < 1 ) {
+			return new WP_Error( 'invalid_post_id', 'A valid source post ID is required.' );
+		}
+		if ( function_exists( 'PLL' ) && ! class_exists( 'SWQ_Multilingual_Relations' ) ) {
+			return new WP_Error( 'swq_multilingual_dependency_missing', 'Install the matching multilingual relations MU plugin before translating articles.' );
+		}
+		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+			return new WP_Error( 'forbidden', 'You are not allowed to translate this content item.', [ 'status' => 403 ] );
+		}
+		if ( ! current_user_can( 'edit_others_posts' ) ) {
+			unset( $input['additional_prompt'] );
+		}
+		ignore_user_abort( true );
+		// A whole job can contain multiple long model requests. HTTP timeouts remain bounded.
+		set_time_limit( 0 );
+		if ( '' === self::$queue_option ) {
+			SlyTranslate\TranslationProgressTracker::clear_cancelled();
+		}
+		$previous_context = self::$translation_context;
+		self::$translation_context = [ 'post_id' => $post_id, 'target_language' => sanitize_key( $input['target_language'] ?? '' ) ];
+		self::trace_event( 'article_entry', self::$translation_context );
+		try {
+			return self::with_translation_model( $input, static fn() => self::run_full_article_job( $input ) );
+		} finally {
+			SlyTranslate\TranslationProgressTracker::clear_progress( $post_id );
+			self::$translation_context = $previous_context;
+		}
+	}
+
+	/** Single field entry used by taxonomy and media workflows as well as editor text. */
+	public static function translate_auxiliary( string $text, string $to, string $from, string $field, string $hint = '', array $input = [] ) {
+		if ( '' === trim( $text ) ) {
+			return $text;
+		}
+		return self::with_translation_model( $input, static fn() => self::translate_field_value( $text, $to, $from, $field, $field, 0, $hint ) );
+	}
+
+	private static function translation_callbacks(): array {
+		return [
+			'ai-translate/translate-content'      => 'translate_article',
+			'ai-translate/translate-content-bulk' => 'translate_bulk',
+			'ai-translate/translate-text'         => 'translate_editor_text',
+			'ai-translate/translate-blocks'       => 'translate_editor_blocks',
+			'ai-translate/prepare-client-translation' => 'prepare_client_translation',
+			'ai-translate/prepare-client-translation-bulk' => 'prepare_client_translation_bulk',
+			'ai-translate/apply-client-translation' => 'apply_client_translation',
+			'ai-translate/apply-client-translation-bulk' => 'apply_client_translation_bulk',
+			'ai-translate/cancel-translation' => 'cancel_translation',
+		];
+	}
+
+	public static function register_translation_ability( array $args, string $name ): array {
+		$callbacks = self::translation_callbacks();
+		if ( isset( $callbacks[$name] ) ) {
+			$args['execute_callback'] = [ self::class, $callbacks[$name] ];
+			if ( isset( $args['input_schema']['properties']['post_status'] ) ) {
+				$args['input_schema']['properties']['post_status']['description'] = 'New translations are drafts; overwrites retain the current target status.';
+			}
+			if ( in_array( $name, [ 'ai-translate/translate-content-bulk', 'ai-translate/apply-client-translation-bulk' ], true ) ) {
+				$args['output_schema']['properties']['results']['items']['properties']['error']['type'] = [ 'string', 'null' ];
+			}
+		}
+		return $args;
+	}
+
+	public static function register_translation_routes( array $endpoints ): array {
+		foreach ( self::translation_callbacks() as $name => $method ) {
+			$route = '/ai-translate/v1/' . $name . '/run';
+			foreach ( $endpoints[$route] ?? [] as $index => $endpoint ) {
+				if ( is_array( $endpoint ) && isset( $endpoint['callback'] ) ) {
+					$endpoints[$route][$index]['callback'] = static fn( WP_REST_Request $request ) => self::$method( self::get_rest_input( $request ) );
+				}
+			}
+		}
+		return $endpoints;
+	}
+
+	public static function replace_native_handlers(): void {
+		if ( ! class_exists( 'SlyTranslate\\TranslationQueue' ) ) {
+			return;
+		}
+		// 1.11.4 has no worker callback filter. Keep its enqueue, schedule, status
+		// and cancel APIs and replace only the action that executes one post.
+		$hook = SlyTranslate\TranslationQueue::WORKER_HOOK;
+		remove_action( $hook, [ SlyTranslate\TranslationQueue::class, 'process_queued_translation' ], 10 );
+		add_action( $hook, [ self::class, 'process_queued_translation' ], 10, 2 );
+		remove_action( 'transition_post_status', [ SlyTranslate\AutoPublishTranslationService::class, 'handle_transition_post_status' ], 10 );
+		add_action( 'transition_post_status', [ self::class, 'handle_auto_publish' ], 10, 3 );
+		remove_action( 'admin_post_slytranslate_single', [ SlyTranslate\ListTableTranslation::class, 'handle_single_translate' ] );
+		add_action( 'admin_post_slytranslate_single', [ self::class, 'handle_single_translate' ] );
+		add_action( 'current_screen', [ self::class, 'replace_legacy_bulk_handler' ], 20 );
+		// Polylang provides a creation-only media hook, after its own copy hooks.
+		remove_action( 'pll_translate_media', [ SlyTranslate\MediaTranslationService::class, 'handle_pll_translate_media' ], 10 );
+		add_action( 'pll_translate_media', [ self::class, 'translate_new_media_text' ], 20, 3 );
+	}
+
+	public static function handle_auto_publish( $new, $old, $post ): void {
+		if ( 'publish' !== $new || 'publish' === $old || ! $post instanceof WP_Post || '1' !== get_option( 'slytranslate_new_post', '0' ) ) {
+			return;
+		}
+		$previous_user = get_current_user_id();
+		// A scheduled WordPress publication runs without a browser session. The
+		// source author is the natural actor; never silently use an administrator.
+		if ( ! $previous_user ) {
+			wp_set_current_user( (int) $post->post_author );
+		}
+		try {
+			if ( get_current_user_id() && current_user_can( 'edit_post', $post->ID ) ) {
+				SlyTranslate\AutoPublishTranslationService::handle_transition_post_status( $new, $old, $post );
+			}
+		} finally {
+			if ( $previous_user !== get_current_user_id() ) {
+				wp_set_current_user( $previous_user );
+			}
+		}
+	}
+
+	public static function translate_editor_text( $input ) {
+		return self::translate_editor_value( $input, 'text' );
+	}
+
+	public static function translate_editor_blocks( $input ) {
+		return self::translate_editor_value( $input, 'content' );
+	}
+
+	private static function translate_editor_value( $input, string $field ) {
+		$input = is_array( $input ) ? $input : [];
+		$text = $input[$field] ?? '';
+		$from = sanitize_key( $input['source_language'] ?? '' );
+		$to = sanitize_key( $input['target_language'] ?? '' );
+		if ( ! is_string( $text ) || '' === trim( $text ) || '' === $from || '' === $to ) {
+			return new WP_Error( 'swq_translation_invalid_input', 'Source text and both languages are required.' );
+		}
+		SlyTranslate\TranslationProgressTracker::clear_cancelled();
+		$hint = mb_substr( sanitize_textarea_field( $input['additional_prompt'] ?? '' ), 0, 2000 );
+		$result = 'content' === $field
+			? self::with_translation_model( $input, static fn() => self::translate_full_content( $text, $to, $from, $hint, 0, '', '' ) )
+			: self::translate_auxiliary( $text, $to, $from, 'text', $hint, $input );
+		return is_wp_error( $result ) ? $result : [ 'translated_' . $field => $result, 'source_language' => $from, 'target_language' => $to ];
+	}
+
+	public static function translate_bulk( $input ) {
+		$input = is_array( $input ) ? $input : [];
+		$to = sanitize_key( $input['target_language'] ?? '' );
+		if ( '' === $to ) {
+			return new WP_Error( 'missing_target_language', 'Target language is required.' );
+		}
+		$ids = SlyTranslate\TranslationQueryService::resolve_bulk_source_post_ids( $input );
+		if ( is_wp_error( $ids ) ) {
+			return $ids;
+		}
+		if ( ! current_user_can( 'edit_others_posts' ) ) {
+			unset( $input['additional_prompt'] );
+		}
+		$summary = [ 'results' => [], 'total' => count( $ids ), 'succeeded' => 0, 'failed' => 0, 'skipped' => 0 ];
+		if ( ! empty( $input['background'] ) && SlyTranslate\TranslationQueue::is_available() ) {
+			return self::with_translation_model( $input, static function () use ( $ids, $to, $input, $summary ) {
+				$input['model_slug'] = self::$selected_model;
+				$input = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug' ] ) );
+				$queued = SlyTranslate\TranslationQueue::enqueue_bulk( $ids, $to, $input );
+				return is_wp_error( $queued ) ? $queued : $summary + [ 'queued' => true, 'job_id' => $queued['job_id'] ];
+			} );
+		}
+		foreach ( $ids as $id ) {
+			$input['post_id'] = $id;
+			self::add_bulk_result( $summary, $id, self::translate_article( $input ) );
+		}
+		return $summary;
+	}
+
+	private static function add_bulk_result( array &$summary, int $post_id, $result ): void {
+		$error = is_wp_error( $result );
+		$skip = $error && in_array( $result->get_error_code(), [ 'translation_exists', 'same_language' ], true );
+		$status = $skip ? 'skipped' : ( $error ? 'failed' : 'success' );
+		++$summary[ $skip ? 'skipped' : ( $error ? 'failed' : 'succeeded' ) ];
+		$id = $error ? 0 : absint( $result['translated_post_id'] );
+		$summary['results'][] = [
+			'source_post_id' => $post_id, 'translated_post_id' => $id,
+			'status' => $status, 'error' => $error ? $result->get_error_message() : null,
+			'edit_link' => $id ? (string) get_edit_post_link( $id, 'raw' ) : '',
+		];
+	}
+
+	private static function fresh_queue_job( string $key ): ?array {
+		wp_cache_delete( $key, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		$job = get_option( $key );
+		return is_array( $job ) ? $job : null;
+	}
+
+	private static function queue_result_lock( string $key ): string {
+		global $wpdb;
+		return 'swq_job_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix . ':' . $key ), 0, 48 );
+	}
+
+	public static function cancel_translation( $input ) {
+		global $wpdb;
+		$input = is_array( $input ) ? $input : [];
+		$job_id = sanitize_key( $input['job_id'] ?? '' );
+		if ( '' === $job_id ) {
+			return SlyTranslate\AI_Translate::execute_cancel_translation( $input );
+		}
+		$lock = self::queue_result_lock( 'slytranslate_queue_job_' . $job_id );
+		if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $lock ) ) ) {
+			return new WP_Error( 'swq_queue_busy', 'Queue status is being updated. Retry cancellation.' );
+		}
+		try {
+			self::fresh_queue_job( 'slytranslate_queue_job_' . $job_id );
+			return SlyTranslate\AI_Translate::execute_cancel_translation( $input );
+		} finally {
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
+	}
+
+	private static function translation_cancelled(): bool {
+		if ( '' !== self::$queue_option ) {
+			return 'cancelled' === ( self::fresh_queue_job( self::$queue_option )['status'] ?? 'cancelled' );
+		}
+		return SlyTranslate\TranslationProgressTracker::is_cancelled();
+	}
+
+	public static function process_queued_translation( $job_id, $post_id ): void {
+		global $wpdb;
+		$post_id = absint( $post_id );
+		$key = 'slytranslate_queue_job_' . sanitize_key( (string) $job_id );
+		$job = self::fresh_queue_job( $key );
+		if ( ! $job || ! in_array( $post_id, $job['post_ids'], true ) || in_array( $job['status'], [ 'completed', 'cancelled' ], true ) ) {
+			return;
+		}
+		// Deduplicate delivery of the same queue item. Different posts may run in parallel.
+		$lock = 'swq_item_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix . ':' . $key . ':' . $post_id ), 0, 48 );
+		if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) ) {
+			return;
+		}
+		$previous_user = get_current_user_id();
+		try {
+			$job = self::fresh_queue_job( $key );
+			if ( ! $job || in_array( $job['status'], [ 'completed', 'cancelled' ], true ) || in_array( $post_id, array_column( $job['results'], 'source_post_id' ), true ) ) {
+				return;
+			}
+			wp_set_current_user( absint( $job['user_id'] ?? 0 ) );
+			$input = (array) $job['options'];
+			$input['post_id'] = $post_id;
+			$input['target_language'] = $job['target_language'];
+			self::$queue_option = $key;
+			try {
+				$result = self::translate_article( $input );
+			} catch ( Throwable $exception ) {
+				$result = new WP_Error( 'swq_queue_translation_exception', 'The queued translation raised an exception. Review the translation log.' );
+				self::trace_event( 'queue_translation_exception', [ 'post_id' => $post_id, 'type' => get_class( $exception ) ] );
+			}
+			// Serialize the short result update without holding a global lock during AI calls.
+			$job_lock = self::queue_result_lock( $key );
+			if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $job_lock ) ) ) {
+				throw new RuntimeException( 'Cannot record the queued translation result. Inspect the existing target before retrying.' );
+			}
+			try {
+				$job = self::fresh_queue_job( $key );
+				if ( ! $job || in_array( $post_id, array_column( $job['results'], 'source_post_id' ), true ) ) {
+					return;
+				}
+				self::add_bulk_result( $job, $post_id, $result );
+				++$job['processed'];
+				if ( 'cancelled' !== $job['status'] ) {
+					$job['status'] = $job['processed'] >= $job['total'] ? 'completed' : 'running';
+				}
+				update_option( $key, $job, false );
+				if ( self::fresh_queue_job( $key ) !== $job ) {
+					throw new RuntimeException( 'The queued translation result could not be verified.' );
+				}
+			} finally {
+				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $job_lock ) );
+			}
+		} finally {
+			self::$queue_option = '';
+			wp_set_current_user( $previous_user );
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
+	}
+
+	public static function handle_single_translate(): void {
+		$post_id = absint( wp_unslash( $_GET['post_id'] ?? 0 ) );
+		$lang = sanitize_key( wp_unslash( $_GET['lang'] ?? '' ) );
+		if ( ! $post_id || ! $lang ) {
+			wp_die( 'Invalid request.' );
+		}
+		check_admin_referer( 'slytranslate_single_' . $post_id . '_' . $lang );
+		$post = get_post( $post_id );
+		if ( ! $post || ! current_user_can( 'edit_post', $post_id ) ) {
+			wp_die( 'You are not allowed to translate this content item.' );
+		}
+		$result = self::translate_article( [ 'post_id' => $post_id, 'target_language' => $lang ] );
+		$redirect = add_query_arg( 'slytranslate_notice_nonce', wp_create_nonce( 'slytranslate_notice' ), admin_url( 'edit.php?post_type=' . rawurlencode( $post->post_type ) ) );
+		$redirect = is_wp_error( $result ) ? add_query_arg( 'slytranslate_error', rawurlencode( $result->get_error_message() ), $redirect ) : add_query_arg( 'slytranslate_done', '1', $redirect );
+		wp_safe_redirect( $redirect );
+		exit;
+	}
+
+	public static function replace_legacy_bulk_handler( $screen ): void {
+		$hook = 'handle_bulk_actions-edit-' . $screen->post_type;
+		if ( remove_filter( $hook, [ SlyTranslate\ListTableTranslation::class, 'handle_bulk_translate' ], 10 ) ) {
+			add_filter( $hook, [ self::class, 'handle_legacy_bulk_translate' ], 10, 3 );
+		}
+	}
+
+	public static function handle_legacy_bulk_translate( string $redirect, string $action, array $ids ): string {
+		if ( ! str_starts_with( $action, 'slytranslate_to_' ) || ! apply_filters( 'slytranslate_legacy_bulk_actions_enabled', false ) ) {
+			return $redirect;
+		}
+		$result = self::translate_bulk( [ 'post_ids' => $ids, 'target_language' => substr( $action, strlen( 'slytranslate_to_' ) ) ] );
+		return add_query_arg( [
+			'slytranslate_bulk_ok' => is_wp_error( $result ) ? 0 : $result['succeeded'],
+			'slytranslate_bulk_skipped' => is_wp_error( $result ) ? 0 : $result['skipped'],
+			'slytranslate_bulk_errors' => is_wp_error( $result ) ? count( $ids ) : $result['failed'],
+			'slytranslate_notice_nonce' => wp_create_nonce( 'slytranslate_bulk_notice' ),
+		], $redirect );
+	}
+
+	public static function translate_new_media_text( $source_id, $target_id, $to ): void {
+		$source_id = absint( $source_id );
+		$target_id = absint( $target_id );
+		$source = get_post( $source_id );
+		$target = get_post( $target_id );
+		$from = (string) pll_get_post_language( $source_id );
+		if ( ! $source || ! $target || 'attachment' !== $source->post_type || 'attachment' !== $target->post_type || $source_id === $target_id || ! $from || $from === $to || $to !== pll_get_post_language( $target_id ) ) {
+			return;
+		}
+		$fields = [ 'post_excerpt' => 'media_caption', 'post_content' => 'media_description' ];
+		$update = [ 'ID' => $target_id ];
+		foreach ( $fields as $field => $label ) {
+			$value = (string) $source->$field;
+			// A different target value has already been provided by another editor or integration.
+			if ( '' === trim( $value ) || $value !== (string) $target->$field ) {
+				continue;
+			}
+			$result = self::translate_auxiliary( $value, $to, $from, $label );
+			if ( ! is_wp_error( $result ) ) {
+				$update[$field] = $result;
+			} else {
+				self::record_media_error( $target_id, $label, $result );
+			}
+		}
+		if ( count( $update ) > 1 ) {
+			$saved = wp_update_post( wp_slash( $update ), true );
+			if ( is_wp_error( $saved ) ) {
+				self::record_media_error( $target_id, 'caption_or_description_save', $saved );
+			}
+		}
+		if ( self::$featured_media_creation ) {
+			return; // The translated body or title supplies the featured alt.
+		}
+		$key = '_wp_attachment_image_alt';
+		$alt = (string) get_post_meta( $source_id, $key, true );
+		if ( '' !== trim( $alt ) && $alt === (string) get_post_meta( $target_id, $key, true ) ) {
+			$result = self::translate_auxiliary( $alt, $to, $from, 'media_alt' );
+			if ( ! is_wp_error( $result ) ) {
+				update_post_meta( $target_id, $key, wp_slash( $result ) );
+			} else {
+				self::record_media_error( $target_id, 'media_alt', $result );
+			}
+		}
+	}
+
+	private static function record_media_error( int $id, string $field, WP_Error $error ): void {
+		self::trace_event( 'media_translation_failed', [ 'attachment_id' => $id, 'field' => $field, 'error' => $error->get_error_code() ] );
+		if ( self::$featured_media_creation ) {
+			self::$featured_media_errors[] = $field . ' (' . $error->get_error_code() . ')';
+		}
+	}
+
+	private static function validate_target_language( string $source, string $translated, string $to ) {
+		if ( 'ja' !== self::target_language_base( $to ) ) {
+			return true;
+		}
+		// A substantial unchanged prose segment without Japanese kana is a
+		// conservative passthrough signal. Kanji-only labels and machine tokens
+		// are valid Japanese, so character presence alone is never a failure.
+		$plain = static function ( string $text ): string {
+			$text = preg_replace( '~SWQPLAINSTART(\d{6})END.*?SWQPLAINSTOP\1END~s', ' ', $text );
+			$text = preg_replace( self::PROTECTED_TOKEN_REGEX, ' ', $text );
+			$text = preg_replace( '~<(pre|code)\\b[^>]*>.*?</\\1>~isu', ' ', $text );
+			$text = preg_replace( '~https?://[^\\s<>]+~u', ' ', wp_strip_all_tags( $text ) );
+			return trim( preg_replace( '/\\s+/u', ' ', $text ) );
+		};
+		$original = $plain( $source );
+		$output = $plain( $translated );
+		if ( $original === $output && preg_match_all( '/\\p{Han}/u', $output ) >= 24 && ! preg_match( '/[\\p{Hiragana}\\p{Katakana}]/u', $output ) ) {
+			return new WP_Error( 'swq_translation_language_passthrough', 'Substantial source-language prose was returned unchanged without Japanese kana.' );
+		}
+		return true;
+	}
+
+	private static function record_openai_usage( array $response ): void {
+		$usage = $response['usage'] ?? null;
+		if ( ! is_array( $usage ) || ! is_int( $usage['prompt_tokens'] ?? null ) || ! is_int( $usage['completion_tokens'] ?? null ) ) {
+			self::trace_event( 'openai_usage_unavailable', [ 'model' => self::OPENAI_MODEL ] );
+			return;
+		}
+		$input = (int) $usage['prompt_tokens'];
+		$output = (int) ( $usage['completion_tokens'] ?? 0 );
+		$cached = max( 0, min( $input, (int) ( $usage['prompt_tokens_details']['cached_tokens'] ?? 0 ) ) );
+		$cache_write = max( 0, min( $input - $cached, (int) ( $usage['prompt_tokens_details']['cache_write_tokens'] ?? 0 ) ) );
+		$reasoning = (int) ( $usage['completion_tokens_details']['reasoning_tokens'] ?? 0 );
+		// Official standard USD rates, including long-context multipliers.
+		$input_multiplier = $input > 272000 ? 2 : 1;
+		$output_multiplier = $input > 272000 ? 1.5 : 1;
+		$record = self::$translation_context + [
+			'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT,
+			'input_tokens' => $input, 'cached_input_tokens' => $cached, 'cache_write_tokens' => $cache_write, 'output_tokens' => $output,
+			'service_tier' => $response['service_tier'] ?? null,
+			'reasoning_tokens' => $reasoning, 'total_tokens' => (int) ( $usage['total_tokens'] ?? $input + $output ),
+			'estimated_usd' => round( ( ( ( $input - $cached - $cache_write ) * 2 + $cached * 0.10 + $cache_write * 2.50 ) * $input_multiplier + $output * 10 * $output_multiplier ) / 1000000, 8 ),
+		];
+		self::trace_event( 'openai_usage', $record );
+		error_log( '[SWQ OpenAI usage] ' . wp_json_encode( $record ) );
 	}
 
 	private static function run_full_article_job( array $input ) {
@@ -473,6 +811,7 @@ final class SWQ_AI_Translation_Pipeline {
 			&& method_exists( 'SlyTranslate\\TranslationProgressTracker', 'clear_progress' )
 		) {
 			SlyTranslate\TranslationProgressTracker::clear_progress( $post_id );
+			SlyTranslate\TranslationProgressTracker::initialize_context( $post_id );
 		}
 
 		$prepare_input = [
@@ -485,7 +824,7 @@ final class SWQ_AI_Translation_Pipeline {
 			$prepare_input['source_language'] = $source_language;
 		}
 
-		$prepared = SlyTranslate\ClientTranslationWorkflowService::prepare_single( $prepare_input );
+		$prepared = self::prepare_complete( $prepare_input );
 		if ( is_wp_error( $prepared ) ) {
 			self::trace_event( 'prepare_failed', [ 'error_code' => $prepared->get_error_code() ] );
 			return $prepared;
@@ -494,23 +833,37 @@ final class SWQ_AI_Translation_Pipeline {
 			return new WP_Error( 'swq_full_article_prepare_invalid', 'SlyTranslate returned no translation units.' );
 		}
 
+		$existing_id = absint( $prepared['existing_translation_id'] ?? 0 );
+		if ( $existing_id && $overwrite && ! current_user_can( 'edit_post', $existing_id ) ) {
+			return new WP_Error( 'forbidden_post', 'The current user cannot edit the target translation.' );
+		}
+		if ( function_exists( 'pll_languages_list' ) && ! in_array( $target_language, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) {
+			return new WP_Error( 'invalid_target_language', 'The requested target language is not registered.' );
+		}
+
 		$unit_summary = [];
 		foreach ( $prepared['units'] as $trace_unit ) {
 			if ( ! is_array( $trace_unit ) ) {
 				continue;
 			}
+			$phase = in_array( $trace_unit['field'], [ 'title', 'content', 'excerpt' ], true ) ? $trace_unit['field'] : 'meta';
+			SlyTranslate\TranslationProgressTracker::register_phase_units( $phase, self::char_length( (string) $trace_unit['source'] ) );
 			$unit_summary[] = [
 				'id'           => (string) ( $trace_unit['id'] ?? '' ),
 				'field'        => (string) ( $trace_unit['field'] ?? '' ),
 				'source_chars' => self::char_length( (string) ( $trace_unit['source'] ?? '' ) ),
 			];
 		}
+		SlyTranslate\TranslationProgressTracker::register_phase_units( 'saving', 1 );
 		self::trace_event( 'prepare_succeeded', [ 'units' => $unit_summary ] );
 
 		$resolved_source_language = sanitize_key(
-			(string) ( $prepared['source_language'] ?? ( '' !== $source_language ? $source_language : 'zh' ) )
+			(string) ( $prepared['source_language'] ?? $source_language )
 		);
 
+		if ( '' === $resolved_source_language ) {
+			return new WP_Error( 'swq_translation_source_language_missing', 'SlyTranslate did not resolve the source language.' );
+		}
 		$article_title = '';
 		$article_excerpt = '';
 		foreach ( $prepared['units'] as $unit ) {
@@ -529,7 +882,7 @@ final class SWQ_AI_Translation_Pipeline {
 		$translations                = [];
 		$non_content_units           = [];
 		$content_units               = [];
-		$validated_translated_content = null;
+		$validated_translated_content = '';
 
 		foreach ( $prepared['units'] as $unit ) {
 			if ( ! is_array( $unit ) ) {
@@ -542,8 +895,8 @@ final class SWQ_AI_Translation_Pipeline {
 				$non_content_units[] = $unit;
 			}
 		}
-		if ( self::OPENAI_MODEL === self::$selected_model && 1 !== count( $content_units ) ) {
-			return new WP_Error( 'swq_openai_content_unit_count_invalid', 'GPT-6.2 Sol requires exactly one full article content unit.' );
+		if ( count( $content_units ) > 1 || ( [] === $content_units && '' !== trim( (string) get_post_field( 'post_content', $post_id, 'raw' ) ) ) ) {
+			return new WP_Error( 'swq_full_article_content_unit_count_invalid', 'The protected pipeline requires exactly one full article content unit.' );
 		}
 
 		/*
@@ -554,6 +907,9 @@ final class SWQ_AI_Translation_Pipeline {
 		$ordered_units = array_merge( $non_content_units, $content_units );
 
 		foreach ( $ordered_units as $unit ) {
+			if ( self::translation_cancelled() ) {
+				return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
+			}
 			$id = isset( $unit['id'] ) && is_string( $unit['id'] ) ? $unit['id'] : '';
 			if ( '' === $id ) {
 				continue;
@@ -561,6 +917,8 @@ final class SWQ_AI_Translation_Pipeline {
 
 			$field  = (string) ( $unit['field'] ?? '' );
 			$source = (string) ( $unit['source'] ?? '' );
+			$phase = in_array( $field, [ 'title', 'content', 'excerpt' ], true ) ? $field : 'meta';
+			SlyTranslate\TranslationProgressTracker::mark_phase( $phase );
 
 			self::trace_event(
 				'unit_started',
@@ -616,7 +974,7 @@ final class SWQ_AI_Translation_Pipeline {
 			// PolylangAdapter sanitizes titles and string meta on apply. Reject
 			// URLs that this existing operation would alter (e.g. percent escapes)
 			// before any article is created or updated, including skipped titles.
-			if ( self::OPENAI_MODEL === self::$selected_model && in_array( $field, [ 'title', 'meta' ], true ) ) {
+			if ( in_array( $field, [ 'title', 'meta' ], true ) ) {
 				$urls = self::validate_exact_urls( $source, sanitize_text_field( (string) $translated ) );
 				if ( is_wp_error( $urls ) ) {
 					return self::wrap_field_error( $urls, $post_id, $field, $id, $source, (string) $translated );
@@ -627,48 +985,324 @@ final class SWQ_AI_Translation_Pipeline {
 				$validated_translated_content = (string) $translated;
 			}
 
+			SlyTranslate\TranslationProgressTracker::advance_units( $phase, max( 32, self::char_length( $source ) ) );
 			$translations[] = [
 				'id'         => $id,
 				'translated' => (string) $translated,
 			];
 		}
 
-		// New translations stay draft; overwrites preserve the target's current status.
-		$apply_post_status = 'draft';
-		$existing_translation_id = absint( $prepared['existing_translation_id'] ?? 0 );
-		if ( $existing_translation_id > 0 ) {
-			$existing_post_status = get_post_status( $existing_translation_id );
-			if ( is_string( $existing_post_status ) && '' !== $existing_post_status ) {
-				$apply_post_status = $existing_post_status;
+		if ( self::translation_cancelled() ) {
+			return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
+		}
+		SlyTranslate\TranslationProgressTracker::mark_phase( 'saving' );
+		$result = self::apply_validated_package( $prepared, $translations, $validated_translated_content );
+		if ( ! is_wp_error( $result ) ) {
+			SlyTranslate\TranslationProgressTracker::complete_phase( 'saving' );
+			SlyTranslate\TranslationProgressTracker::set_progress( 'done' );
+		}
+		return $result;
+	}
+
+	/** Extend the native prepare protocol where its short scalar-only meta units omit configured data. */
+	private static function prepare_complete( array $input ) {
+		$prepared = SlyTranslate\ClientTranslationWorkflowService::prepare_single( $input );
+		return is_wp_error( $prepared ) ? $prepared : self::complete_meta_units( $prepared );
+	}
+
+	private static function complete_meta_units( array $prepared ) {
+		if ( ! function_exists( 'get_post_meta' ) || ! class_exists( 'SlyTranslate\\MetaTranslationService' ) ) {
+			return $prepared;
+		}
+		$post_id = absint( $prepared['source_post_id'] );
+		$all = get_post_meta( $post_id );
+		$config = SlyTranslate\MetaTranslationService::get_effective_meta_key_config( $post_id, $all, $prepared['source_language'], $prepared['target_language'] );
+		$units = $prepared['units'];
+		$extended = [];
+		foreach ( $config['clear'] as $key ) {
+			if ( '_thumbnail_id' !== $key && ( isset( $all[$key] ) || ( ! empty( $prepared['existing_translation_id'] ) && metadata_exists( 'post', $prepared['existing_translation_id'], $key ) ) ) ) {
+				$extended[$key] = '';
 			}
 		}
+		$structured = [];
+		foreach ( $config['translate'] as $key ) {
+			if ( ! isset( $all[$key] ) || isset( $extended[$key] ) || '_thumbnail_id' === $key ) {
+				continue;
+			}
+			$value = maybe_unserialize( reset( $all[$key] ) );
+			if ( is_object( $value ) ) {
+				return new WP_Error( 'swq_meta_unsupported_object', 'The configured translatable metadata contains an unsupported object.', [ 'meta_key' => $key ] );
+			}
+			if ( is_array( $value ) ) {
+				$structured[$key] = $value;
+			} elseif ( is_string( $value ) && '' !== trim( $value ) && ! in_array( 'meta:' . $key, array_column( $units, 'id' ), true ) ) {
+				$units[] = [ 'id' => 'meta:' . $key, 'field' => 'meta', 'meta_key' => $key, 'source' => $value, 'format' => 'plain_text', 'lookup_keys' => [] ];
+			}
+		}
+		// Native client preparation can expose a serialized array as a string.
+		// Keep structure and nontranslatable subkeys under the native meta service.
+		$prepared['units'] = array_values( array_filter( $units, static function ( array $unit ) use ( $structured, $extended ): bool {
+			$key = $unit['meta_key'] ?? '';
+			return '' === $key || ( '_thumbnail_id' !== $key && ! array_key_exists( $key, $structured ) && ! array_key_exists( $key, $extended ) );
+		} ) );
+		$prepared['swq_structured_meta'] = $structured;
+		$prepared['swq_clear_meta'] = $extended;
+		return $prepared;
+	}
 
+	public static function prepare_client_translation( $input ) {
+		$prepared = self::prepare_complete( is_array( $input ) ? $input : [] );
+		if ( ! is_wp_error( $prepared ) ) {
+			unset( $prepared['swq_structured_meta'], $prepared['swq_clear_meta'] );
+		}
+		return $prepared;
+	}
+
+	public static function prepare_client_translation_bulk( $input ) {
+		$result = SlyTranslate\ClientTranslationWorkflowService::prepare_bulk( is_array( $input ) ? $input : [] );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+		foreach ( $result['packages'] as &$package ) {
+			if ( empty( $package['source_hash'] ) ) {
+				continue;
+			}
+			$complete = self::complete_meta_units( $package );
+			if ( is_wp_error( $complete ) ) {
+				$package = [ 'source_post_id' => $package['source_post_id'], 'error' => $complete->get_error_code(), 'units' => [] ];
+				continue;
+			}
+			$package = $complete;
+			unset( $package['swq_structured_meta'], $package['swq_clear_meta'] );
+			// Keep SlyTranslate 1.11.4's existing bulk package size limit.
+			$length = array_sum( array_map( 'strlen', array_column( $package['units'], 'source' ) ) );
+			if ( $length > 100000 ) {
+				$package = [ 'source_post_id' => $package['source_post_id'], 'too_large_for_bulk_prepare' => true, 'total_chars' => $length, 'units' => [] ];
+			}
+		}
+		unset( $package );
+		return $result;
+	}
+
+	private static function validate_structured_meta( $source, $translated ) {
+		if ( is_array( $source ) && is_array( $translated ) && array_keys( $source ) === array_keys( $translated ) ) {
+			foreach ( $source as $key => $value ) {
+				$valid = self::validate_structured_meta( $value, $translated[$key] );
+				if ( is_wp_error( $valid ) ) {
+					return $valid;
+				}
+			}
+			return true;
+		}
+		if ( is_string( $source ) && is_string( $translated ) ) {
+			return self::validate_exact_urls( $source, $translated );
+		}
+		return $source === $translated ? true : new WP_Error( 'swq_meta_structure_drift', 'A structured metadata value changed type or machine data.' );
+	}
+
+	private static function translate_extended_meta( array $prepared ) {
+		$meta = $prepared['swq_clear_meta'] ?? [];
+		$to = $prepared['target_language'];
+		$from = $prepared['source_language'];
+		foreach ( $prepared['swq_structured_meta'] ?? [] as $key => $value ) {
+			// Reuse the native per-key and ACF subkey specifications. The common
+			// HTTP guard enforces the exact selected model and Sol's xhigh on every
+			// native field/chunk, including any native retry.
+			self::$native_meta_translation = true;
+			try {
+				$translated = SlyTranslate\MetaTranslationService::translate_meta_value_for_key( $key, $value, $to, $from, self::build_field_prompt( '', 'meta', $to ) . "\n" . self::URL_RULE );
+			} finally {
+				self::$native_meta_translation = false;
+			}
+			if ( is_wp_error( $translated ) ) {
+				return $translated;
+			}
+			$valid = self::validate_structured_meta( $value, $translated );
+			if ( is_wp_error( $valid ) ) {
+				return $valid;
+			}
+			$meta[$key] = $translated;
+		}
+		return $meta;
+	}
+
+	/** The separate client-provided translation protocol uses the same guarded save path. */
+	public static function apply_client_translation( $input ) {
+		$input = is_array( $input ) ? $input : [];
+		if ( function_exists( 'PLL' ) && ! class_exists( 'SWQ_Multilingual_Relations' ) ) {
+			return new WP_Error( 'swq_multilingual_dependency_missing', 'Install the matching multilingual relations MU plugin before applying translations.' );
+		}
+		$post_id = absint( $input['source_post_id'] ?? 0 );
+		$prepared = self::prepare_complete( $input );
+		if ( is_wp_error( $prepared ) ) {
+			return $prepared;
+		}
+		if ( empty( $input['source_hash'] ) || $input['source_hash'] !== $prepared['source_hash'] ) {
+			return new WP_Error( 'stale_source', 'Prepare a fresh translation package before applying client translations.' );
+		}
+		$translations = [];
+		foreach ( (array) ( $input['translations'] ?? [] ) as $unit ) {
+			if ( ! is_array( $unit ) || ! is_string( $unit['id'] ?? null ) || ! is_string( $unit['translated'] ?? null ) || isset( $translations[$unit['id']] ) ) {
+				return new WP_Error( 'swq_client_invalid_units', 'Each translation unit must be unique and contain text.' );
+			}
+			$translations[$unit['id']] = $unit['translated'];
+		}
+		if ( array_diff( array_column( $prepared['units'], 'id' ), array_keys( $translations ) ) || count( $translations ) !== count( $prepared['units'] ) ) {
+			return new WP_Error( 'swq_client_incomplete_units', 'The supplied translations must cover every prepared source unit.' );
+		}
+		$content = '';
+		foreach ( $prepared['units'] as $unit ) {
+			$id = $unit['id'];
+			$source = (string) $unit['source'];
+			$value = $translations[$id];
+			if ( 'content' === $unit['field'] ) {
+				$validation = self::validate_client_content( $source, $value, $prepared['target_language'] );
+				$content = $value;
+			} else {
+				$validation = self::validate_field_value( $source, $value, $prepared['target_language'], $unit['field'], $id, $post_id );
+				if ( ! is_wp_error( $validation ) && in_array( $unit['field'], [ 'title', 'meta' ], true ) ) {
+					$validation = self::validate_exact_urls( $source, sanitize_text_field( $value ) );
+				}
+			}
+			if ( is_wp_error( $validation ) ) {
+				return $validation;
+			}
+		}
+		return self::with_translation_model( $input, static fn() => self::apply_validated_package( $prepared, $input['translations'], $content ) );
+	}
+
+	private static function validate_client_content( string $source, string $value, string $to ) {
+		$protected_source = self::protect_content( $source, true, $to );
+		$protected_value = self::protect_content( $value, true, $to );
+		$immutable_source = self::protect_content( $source, false, $to );
+		if ( is_wp_error( $immutable_source ) ) {
+			return $immutable_source;
+		}
+		if ( is_wp_error( $protected_source ) || is_wp_error( $protected_value ) ) {
+			return is_wp_error( $protected_source ) ? $protected_source : $protected_value;
+		}
+		if ( self::paragraph_run_block_signature( $source ) !== self::paragraph_run_block_signature( $value ) ) {
+			return new WP_Error( 'swq_full_article_gutenberg_structure_drift', 'The client translation changed the Gutenberg structure.' );
+		}
+		foreach ( $immutable_source['map'] as $token => $original ) {
+			if ( ! str_starts_with( $token, 'SWQSTRUCT' ) && substr_count( $source, $original ) !== substr_count( $value, $original ) ) {
+				return new WP_Error( 'swq_client_protected_content_drift', 'The client translation changed protected code or fixed content.' );
+			}
+		}
+		if ( self::client_protected_signature( $protected_source ) !== self::client_protected_signature( $protected_value ) ) {
+			return new WP_Error( 'swq_client_protected_content_drift', 'The client translation moved, added or removed protected content.' );
+		}
+		foreach ( $protected_source['alt_regions'] as $index => $region ) {
+			$source_tag = self::rebuild_image_alt( $region['original'], 'SWQ-ALT' );
+			$target_tag = self::rebuild_image_alt( $protected_value['alt_regions'][$index]['original'], 'SWQ-ALT' );
+			if ( is_wp_error( $source_tag ) || is_wp_error( $target_tag ) || $source_tag !== $target_tag ) {
+				return new WP_Error( 'swq_client_image_drift', 'The client translation changed a fixed image attribute.' );
+			}
+		}
+		$plain = self::validate_plaintext_regions( $protected_value['payload'], $protected_source['plain_regions'] );
+		if ( is_wp_error( $plain ) ) {
+			return $plain;
+		}
+		$markup = self::validate_markup( $protected_source['payload'], $protected_value['payload'] );
+		if ( is_wp_error( $markup ) ) {
+			return $markup;
+		}
+		$urls = self::validate_exact_urls( $source, $value );
+		if ( is_wp_error( $urls ) ) {
+			return $urls;
+		}
+		return self::validate_translation( $protected_source['payload'], $protected_value['payload'], $to );
+	}
+
+	/** Fixed anchors retain their order; inline code may reorder inside one anchor interval. */
+	private static function client_protected_signature( array $protected ): array {
+		preg_match_all( self::PROTECTED_TOKEN_REGEX, $protected['payload'], $matches );
+		$signature = [];
+		$inline = [];
+		foreach ( $matches[0] as $token ) {
+			if ( str_starts_with( $token, 'SWQINLINE' ) ) {
+				$inline[] = $protected['map'][$token];
+				continue;
+			}
+			sort( $inline, SORT_STRING );
+			$signature[] = [ $inline, $token, $protected['map'][$token] ?? '' ];
+			$inline = [];
+		}
+		sort( $inline, SORT_STRING );
+		$signature[] = $inline;
+		return $signature;
+	}
+
+	public static function apply_client_translation_bulk( $input ) {
+		$packages = $input['packages'] ?? [];
+		if ( ! is_array( $packages ) || ! $packages ) {
+			return new WP_Error( 'missing_packages', 'Translation packages are required.' );
+		}
+		$summary = [ 'results' => [], 'total' => count( $packages ), 'succeeded' => 0, 'failed' => 0, 'skipped' => 0 ];
+		foreach ( $packages as $package ) {
+			self::add_bulk_result( $summary, absint( $package['source_post_id'] ?? 0 ), self::apply_client_translation( $package ) );
+		}
+		return $summary;
+	}
+
+	/** Retain SlyTranslate's native source-hash, Polylang adapter and persistence API. */
+	private static function apply_validated_package( array $prepared, array $translations, string $content ) {
+		$existing_id = absint( $prepared['existing_translation_id'] ?? 0 );
+		if ( $existing_id && ! current_user_can( 'edit_post', $existing_id ) ) {
+			return new WP_Error( 'forbidden_post', 'The current user cannot edit the target translation.' );
+		}
+		if ( ! $existing_id && function_exists( 'get_post_field' ) && ! in_array( 'title', array_column( $translations, 'id' ), true ) && '' === trim( (string) get_post_field( 'post_title', $prepared['source_post_id'], 'raw' ) ) ) {
+			$translations[] = [ 'id' => 'title', 'translated' => '' ];
+		}
 		$apply_input = [
-			'source_post_id'  => absint( $prepared['source_post_id'] ?? $post_id ),
-			'target_language' => (string) ( $prepared['target_language'] ?? $target_language ),
-			'source_language' => $resolved_source_language,
+			'source_post_id'  => absint( $prepared['source_post_id'] ),
+			'target_language' => (string) $prepared['target_language'],
+			'source_language' => (string) $prepared['source_language'],
 			'overwrite'       => ! empty( $prepared['overwrite'] ),
-			'post_status'     => $apply_post_status,
-			'source_hash'     => (string) ( $prepared['source_hash'] ?? '' ),
+			'post_status'     => $existing_id ? (string) get_post_status( $existing_id ) : 'draft',
+			'source_hash'     => (string) $prepared['source_hash'],
 			'translations'    => $translations,
 		];
-
-		self::trace_event( 'apply_started', [ 'translation_count' => count( $translations ) ] );
-		$apply_result = SlyTranslate\ClientTranslationWorkflowService::apply_single( $apply_input );
-		self::trace_event(
-			'apply_finished',
-			[
-				'result_type' => self::value_type( $apply_result ),
-				'error_code'  => is_wp_error( $apply_result ) ? $apply_result->get_error_code() : null,
-			]
-		);
-
-		return self::continue_after_apply(
-			$apply_result,
-			$apply_input,
-			$validated_translated_content
-		);
+		$extra_meta = self::translate_extended_meta( $prepared );
+		if ( is_wp_error( $extra_meta ) ) {
+			return $extra_meta;
+		}
+		if ( '' !== self::$queue_option && self::translation_cancelled() ) {
+			return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
+		}
+		$acf_values = array_filter( array_column( $translations, 'translated', 'id' ), static fn( $id ) => str_starts_with( $id, 'acf_block:' ), ARRAY_FILTER_USE_KEY );
+		if ( $acf_values ) {
+			$content = SlyTranslate\AcfBlockTranslator::apply_block_unit_translations( $content, $acf_values );
+		}
+		// The link sanitizer applies to ordinary editorial saves. The approved
+		// translation must keep the exact validated URLs through every entry point.
+		$preserve = static fn( $skip, $data ) => $skip || wp_unslash( $data['post_content'] ?? '' ) === $content;
+		$metadata = static function ( array $meta, int $source_id, string $target ) use ( $apply_input, $extra_meta ): array {
+			if ( $source_id !== $apply_input['source_post_id'] || $target !== $apply_input['target_language'] ) {
+				return $meta;
+			}
+			return array_replace( $meta, array_map( static fn( $value ) => is_array( $value ) ? wp_slash( $value ) : $value, $extra_meta ) );
+		};
+		add_filter( 'swq_ml_validated_translation_meta', $metadata, 10, 3 );
+		add_filter( 'swq_blog_link_sanitizer_preserve_translation', $preserve, 10, 2 );
+		try {
+			self::trace_event( 'apply_started', [ 'translation_count' => count( $translations ) ] );
+			$result = SlyTranslate\ClientTranslationWorkflowService::apply_single( $apply_input );
+			self::trace_event( 'apply_finished', [ 'result_type' => self::value_type( $result ), 'error_code' => is_wp_error( $result ) ? $result->get_error_code() : null ] );
+			if ( ! is_wp_error( $result ) ) {
+				foreach ( $extra_meta as $key => $expected ) {
+					if ( get_post_meta( $result['translated_post_id'], $key, true ) !== $expected ) {
+						return new WP_Error( 'swq_meta_persistence_failed', 'The translated metadata did not match the validated value.', [ 'translated_post_id' => $result['translated_post_id'], 'meta_key' => $key ] );
+					}
+				}
+			}
+			return self::continue_after_apply( $result, $apply_input, $content );
+		} finally {
+			remove_filter( 'swq_ml_validated_translation_meta', $metadata, 10 );
+			remove_filter( 'swq_blog_link_sanitizer_preserve_translation', $preserve, 10 );
+		}
 	}
+
 
 	/**
 	 * @return array|WP_Error
@@ -753,7 +1387,7 @@ final class SWQ_AI_Translation_Pipeline {
 				'alt_status'           => '',
 				'warning_code'         => $featured_image_result->get_error_code(),
 				'warning_message'      => sprintf(
-					'The English article was saved, but featured-image post-processing did not complete: %s',
+					'The translated article was saved, but featured-image post-processing did not complete: %s',
 					$featured_image_result->get_error_message()
 				),
 			];
@@ -860,6 +1494,21 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 		}
 
+		if ( '' === $alt_source && class_exists( 'SlyTranslate\\TranslationRuntime' ) && ( ! empty( $attachment_result['created'] ) || ! metadata_exists( 'post', $translated_attachment_id, '_wp_attachment_image_alt' ) ) ) {
+			$source_alt = (string) get_post_meta( $source_thumbnail_id, '_wp_attachment_image_alt', true );
+			$from = (string) pll_get_post_language( $source_thumbnail_id );
+			if ( '' !== trim( $source_alt ) && '' !== $from ) {
+				$translated_alt = self::translate_auxiliary( $source_alt, $target_language, $from, 'media_alt' );
+				if ( ! is_wp_error( $translated_alt ) ) {
+					$alt = $translated_alt;
+					$alt_source = 'attachment';
+				} else {
+					$attachment_result['warning_code'] = $translated_alt->get_error_code();
+					$attachment_result['warning_message'] = 'The source attachment alt could not be translated.';
+				}
+			}
+		}
+
 		$alt_result = self::persist_translated_attachment_alt(
 			$translated_attachment_id,
 			$alt,
@@ -912,11 +1561,14 @@ final class SWQ_AI_Translation_Pipeline {
 		$meta_key    = '_wp_attachment_image_alt';
 		$current_alt = (string) get_post_meta( $translated_attachment_id, $meta_key, true );
 
+		if ( ! $created && ( '' !== trim( $current_alt ) || metadata_exists( 'post', $translated_attachment_id, $meta_key ) ) ) {
+			return [ 'status' => 'existing_alt_preserved', 'alt_source' => '' ];
+		}
 		if ( '' !== $alt_source ) {
 			if ( $current_alt === $target_alt ) {
 				return [ 'status' => 'alt_unchanged', 'alt_source' => $alt_source ];
 			}
-			update_post_meta( $translated_attachment_id, $meta_key, $target_alt );
+			update_post_meta( $translated_attachment_id, $meta_key, wp_slash( $target_alt ) );
 			if ( $target_alt !== (string) get_post_meta( $translated_attachment_id, $meta_key, true ) ) {
 				return new WP_Error(
 					'swq_featured_image_alt_update_failed',
@@ -925,9 +1577,7 @@ final class SWQ_AI_Translation_Pipeline {
 				);
 			}
 			return [
-				'status'     => 'content' === $alt_source
-					? 'alt_updated_from_content'
-					: 'alt_updated_from_title',
+				'status'     => 'alt_updated_from_' . $alt_source,
 				'alt_source' => $alt_source,
 			];
 		}
@@ -1045,6 +1695,8 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 
 		try {
+			self::$featured_media_errors = [];
+			self::$featured_media_creation = true;
 			$created_id = absint(
 				$polylang->model->post->create_media_translation(
 					$source_attachment_id,
@@ -1093,6 +1745,8 @@ final class SWQ_AI_Translation_Pipeline {
 					'possible_orphan_attachment' => true,
 				]
 			);
+		} finally {
+			self::$featured_media_creation = false;
 		}
 		if ( $created_id < 1 ) {
 			return new WP_Error(
@@ -1110,12 +1764,17 @@ final class SWQ_AI_Translation_Pipeline {
 			);
 		}
 
-		return self::validate_polylang_media_translation(
+		$result = self::validate_polylang_media_translation(
 			$source_attachment_id,
 			$verified_id,
 			$target_language,
 			true
 		);
+		if ( ! is_wp_error( $result ) && self::$featured_media_errors ) {
+			$result['warning_code'] = 'swq_media_text_translation_warning';
+			$result['warning_message'] = 'Media text requires review: ' . implode( ', ', self::$featured_media_errors );
+		}
+		return $result;
 	}
 
 	/**
@@ -1511,9 +2170,10 @@ final class SWQ_AI_Translation_Pipeline {
 		string $additional_prompt
 	) {
 		$prompt = self::build_field_prompt( $additional_prompt, $field, $to );
-		if ( self::OPENAI_MODEL === self::$selected_model ) {
-			$prompt .= "\n" . self::OPENAI_URL_RULE;
+		if ( 'meta' === $field && preg_match( '/(?:title|description|metadesc|excerpt)$/i', $unit_id ) ) {
+			$prompt .= "\nThis is an SEO title or description. Use concise, natural phrasing and preserve the original search intent and technical facts. Keep template variables and product names exactly.";
 		}
+		$prompt .= "\n" . self::URL_RULE;
 		self::trace_event(
 			'field_raw_started',
 			[
@@ -1549,7 +2209,10 @@ final class SWQ_AI_Translation_Pipeline {
 			return self::wrap_field_error( $result, $post_id, $field, $unit_id, $source, '' );
 		}
 
-		$translated = self::unwrap_model_output( (string) $result );
+		return self::validate_field_value( $source, self::unwrap_model_output( (string) $result ), $to, $field, $unit_id, $post_id );
+	}
+
+	private static function validate_field_value( string $source, string $translated, string $to, string $field, string $unit_id, int $post_id ) {
 		if ( '' === trim( $translated ) ) {
 			return self::wrap_field_error(
 				new WP_Error( 'invalid_translation_empty', 'The translated field is empty.' ),
@@ -1560,11 +2223,13 @@ final class SWQ_AI_Translation_Pipeline {
 				$translated
 			);
 		}
-		if ( self::OPENAI_MODEL === self::$selected_model ) {
-			$urls = self::validate_exact_urls( $source, $translated );
-			if ( is_wp_error( $urls ) ) {
-				return self::wrap_field_error( $urls, $post_id, $field, $unit_id, $source, $translated );
-			}
+		$urls = self::validate_exact_urls( $source, $translated );
+		if ( is_wp_error( $urls ) ) {
+			return self::wrap_field_error( $urls, $post_id, $field, $unit_id, $source, $translated );
+		}
+		$language = self::validate_target_language( $source, $translated, $to );
+		if ( is_wp_error( $language ) ) {
+			return self::wrap_field_error( $language, $post_id, $field, $unit_id, $source, $translated );
 		}
 
 		if ( ! class_exists( 'SlyTranslate\TranslationValidator' ) ) {
@@ -1702,7 +2367,7 @@ final class SWQ_AI_Translation_Pipeline {
 		string $article_title,
 		string $article_excerpt
 	) {
-		$protected = self::protect_content( $content );
+		$protected = self::protect_content( $content, false, $to );
 		if ( is_wp_error( $protected ) ) {
 			return $protected;
 		}
@@ -1728,9 +2393,7 @@ final class SWQ_AI_Translation_Pipeline {
 		$prompt_parts[] = self::build_content_prompt( $to );
 
 		$full_prompt = implode( "\n\n", $prompt_parts );
-		if ( self::OPENAI_MODEL === self::$selected_model ) {
-			$full_prompt .= "\n" . self::OPENAI_URL_RULE;
-		}
+		$full_prompt .= "\n" . self::URL_RULE;
 		self::$state = [
 			'active'          => true,
 			'post_id'         => $post_id,
@@ -1883,18 +2546,14 @@ final class SWQ_AI_Translation_Pipeline {
 			return $plaintext_validation;
 		}
 
-		if ( self::OPENAI_MODEL === self::$selected_model ) {
-			$markup = self::validate_openai_markup( $payload, $translated_payload );
-			if ( is_wp_error( $markup ) ) {
-				return $markup;
-			}
-			// Check every model-visible URL, including logical Plaintext and alt
-			// values, before Gutenberg serializes them into JSON and render HTML.
-			// The remaining URLs live in exact source tokens or image attributes.
-			$urls = self::validate_exact_urls( $payload, $translated_payload );
-			if ( is_wp_error( $urls ) ) {
-				return $urls;
-			}
+		$markup = self::validate_markup( $payload, $translated_payload );
+		if ( is_wp_error( $markup ) ) {
+			return $markup;
+		}
+		// Every provider preserves the model-visible URLs, including Plaintext values.
+		$urls = self::validate_exact_urls( $payload, $translated_payload );
+		if ( is_wp_error( $urls ) ) {
+			return $urls;
 		}
 
 		$translation_validation = self::validate_translation( $payload, $translated_payload, $to );
@@ -2007,7 +2666,7 @@ REGEX;
 	}
 
 	/** Keep existing HTML tags and registered shortcodes, allowing paragraph-run reflow. */
-	private static function validate_openai_markup( string $source, string $translated ) {
+	private static function validate_markup( string $source, string $translated ) {
 		$signature = static function ( string $payload ): ?array {
 			$payload = preg_replace( '~SWQ(?:PLAIN|ALT)START(\d{6})END.*?SWQ(?:PLAIN|ALT)STOP\1END~s', '', $payload );
 			if ( ! is_string( $payload ) ) {
@@ -2038,7 +2697,7 @@ REGEX;
 		return true;
 	}
 
-	private static function protect_content( string $content ) {
+	private static function protect_content( string $content, bool $reveal_plaintext = false, string $target_language = 'en' ) {
 		if ( preg_match( self::PROTECTED_TOKEN_REGEX, $content )
 			|| str_contains( $content, self::TRANSLATION_TAIL_GUARD )
 		) {
@@ -2137,7 +2796,7 @@ REGEX;
 		 */
 		$next = preg_replace_callback(
 			'~<!--\s+wp:kevinbatdorf/code-block-pro\b[^>]*-->.*?<!--\s+/wp:kevinbatdorf/code-block-pro\s+-->~isu',
-			static function ( array $matches ) use ( $replace_block, $make_plain_region ): string {
+			static function ( array $matches ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
 				$block = (string) $matches[0];
 				$text  = self::extract_plaintext_code_block_pro_text( $block );
 
@@ -2146,7 +2805,7 @@ REGEX;
 						$block,
 						$text,
 						'code_block_pro',
-						! self::contains_han_text( $text )
+						! $reveal_plaintext && ! self::contains_cjk_text( $text )
 					);
 				}
 
@@ -2177,11 +2836,11 @@ REGEX;
 
 		$next = preg_replace_callback(
 			'~<!--\s+wp:preformatted\b[^>]*-->.*?<!--\s+/wp:preformatted\s+-->~isu',
-			static function ( array $matches ) use ( $replace_block, $make_plain_region ): string {
+			static function ( array $matches ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
 				$block = (string) $matches[0];
 				$text  = self::extract_pre_element_text( $block );
 
-				if ( null !== $text && self::contains_han_text( $text ) ) {
+				if ( null !== $text && ( $reveal_plaintext || self::contains_cjk_text( $text ) ) ) {
 					return $make_plain_region( $block, $text, 'preformatted' );
 				}
 
@@ -2200,11 +2859,11 @@ REGEX;
 		/* Remaining standalone pre elements are handled conservatively. */
 		$next = preg_replace_callback(
 			'~<pre\b[^>]*>.*?</pre\s*>~isu',
-			static function ( array $matches ) use ( $replace_block, $make_plain_region ): string {
+			static function ( array $matches ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
 				$element = (string) $matches[0];
 				$text    = self::extract_pre_element_text( $element );
 
-				if ( null !== $text && self::contains_han_text( $text ) ) {
+				if ( null !== $text && ( $reveal_plaintext || self::contains_cjk_text( $text ) ) ) {
 					return $make_plain_region( $element, $text, 'raw_pre' );
 				}
 
@@ -2249,7 +2908,7 @@ REGEX;
 		 */
 		$next = preg_replace_callback(
 			'~<img\b[^>]*>~isu',
-			static function ( array $matches ) use ( $replace_html, $make_alt_region ): string {
+			static function ( array $matches ) use ( $replace_html, $make_alt_region, $reveal_plaintext, $target_language ): string {
 				$tag = (string) $matches[0];
 				if ( preg_match( '~\balt\s*=\s*(["\'])(.*?)\\1~isu', $tag, $alt_match ) ) {
 					$alt_text = html_entity_decode(
@@ -2258,7 +2917,7 @@ REGEX;
 						'UTF-8'
 					);
 
-					if ( '' !== trim( $alt_text ) && self::contains_han_text( $alt_text ) ) {
+					if ( '' !== trim( $alt_text ) && ( $reveal_plaintext || 'en' !== self::target_language_base( $target_language ) || self::contains_cjk_text( $alt_text ) ) ) {
 						return $make_alt_region( $tag, $alt_text );
 					}
 				}
@@ -2629,8 +3288,8 @@ REGEX;
 		return [] === $stack;
 	}
 
-	private static function contains_han_text( string $text ): bool {
-		return 1 === preg_match( '/\p{Han}/u', $text );
+	private static function contains_cjk_text( string $text ): bool {
+		return 1 === preg_match( '/[\p{Han}\p{Hiragana}\p{Katakana}]/u', $text );
 	}
 
 	private static function extract_plaintext_code_block_pro_text( string $block ): ?string {
@@ -3108,6 +3767,10 @@ REGEX;
 			);
 		}
 
+		$language = self::validate_target_language( $source, $translated, $target_language );
+		if ( is_wp_error( $language ) ) {
+			return $language;
+		}
 		$validation = SlyTranslate\TranslationValidator::validate( $source, $translated, $target_language );
 		if ( ! is_wp_error( $validation ) ) {
 			return true;
@@ -4155,7 +4818,7 @@ REGEX;
 		}
 
 		$prompt_parts[] = sprintf(
-			'The input is a single WordPress %s value. Translate only the source text and return only the translated value. Preserve URLs, domains, placeholders, variables, shortcodes, brand names, product names, plugin names, service names, commands, parameters, configuration keys, paths, filenames and identifiers exactly. Do not add explanations, labels, quotation marks, Markdown fences or content absent from the source.',
+			'The input is a single WordPress %s value. Apply the requested target language and the shared integrity rules even if optional style instructions conflict. Translate only the source text and return only the translated value. Preserve URLs, domains, placeholders, variables, shortcodes, brand names, product names, plugin names, service names, commands, parameters, configuration keys, paths, filenames and identifiers exactly. Do not add explanations, labels, quotation marks, Markdown fences or content absent from the source.',
 			$field_label
 		);
 
@@ -4171,7 +4834,7 @@ REGEX;
 			. $language_rules
 			. "\n\n"
 			. <<<'PROMPT'
-上方提供的文章标题和摘要只用于理解上下文，不得将它们加入返回的正文。
+上方提供的文章标题和摘要只用于理解上下文，不得将它们加入返回的正文。若可选风格指示与目标语言或以下完整性规则冲突，以目标语言及完整性规则为准。
 
 不可翻译的代码、行内代码、固定 HTML 元素、Gutenberg 区块边界以及部分可翻译区域已替换为受保护占位符。
 
@@ -4185,7 +4848,7 @@ SWQTRANSLATIONTAILGUARDEND 是内部完整性哨兵，不属于 WordPress 正文
 
 SWQBLOCK 开头的占位符代表一个完整、独立且不可翻译的代码块或代码元素。把每个 SWQBLOCK 当作不可移动的文档锚点，保持它们原有的相对顺序和文档位置。不得为了让目标语言更流畅而反转、交换或重新组合两个 SWQBLOCK；只能改写固定 Token 前、后或之间的自然语言，同时保持 Token 顺序不变。例如原文结构是“属性中：SWQBLOCK000001END……提交：SWQBLOCK000002END”时，必须保持 000001 在 000002 之前。
 
-SWQINLINE 开头的占位符代表自然语言中的行内代码。每个 SWQINLINE 只能在其原句或原段落内部因英文语序需要而调整位置，不得移动到其他段落、列表项、标题、表格单元格或章节，也不得把前一段的 SWQINLINE 复制到后一段。
+SWQINLINE 开头的占位符代表自然语言中的行内代码。每个 SWQINLINE 只能在其原句或原段落内部因目标语言语序需要而调整位置，不得移动到其他段落、列表项、标题、表格单元格或章节，也不得把前一段的 SWQINLINE 复制到后一段。
 
 SWQHTML 开头的占位符代表固定 HTML 元素，必须逐字符原样保留一次，且不得移动。
 
@@ -4193,7 +4856,7 @@ SWQSTRUCT 开头的占位符代表原始 Gutenberg 起始或结束区块注释�
 
 匹配的 SWQPARARUNSTART 与 SWQPARARUNSTOP 表示一个顶层、无 attributes 的连续普通 paragraph 区域。每个 START/STOP Token 必须逐字符原样保留一次，不得遗漏、重复、改名、移动、嵌套或交叉。该区域内必须输出一个或多个顶层且无 attributes 的 <p>...</p>；为自然目标语言表达可合并或拆分这些普通 paragraph。合并或拆分时必须保持句子及其标点完整，不得产生空 paragraph，也不得留下仅包含句号、逗号、冒号、分号、括号或其他标点符号的独立 paragraph；如果自然语言内容被合并到相邻 paragraph，对应标点也必须随内容保留在合适的 paragraph 中。不得在区域内输出 Gutenberg block comment、heading、list、image、quote、table、pre、code block 或其他 block-level 元素；不得把区域内容移到 START/STOP 之外，也不得把固定区块内容移入区域。
 
-匹配的 SWQPLAINSTART 与 SWQPLAINSTOP 之间的文本来自 Plaintext 或预格式化区块。每一对 START/STOP 是不可移动的区块级边界，必须完整、唯一、按编号顺序保留；不得把边界外的内容移入其中，也不得把区域内容移到边界外。默认翻译其中每个人类语言片段，包括作者编写的标签、注释、摘要、说明和描述，即使它们很短、单独占一行、看起来像终端输出，或与 URL、域名和标识符混合。允许翻译的自然语言可以按自然英文需要合并或拆分物理行，但区域不得为空或整体遗漏。保留机器值，但翻译其周围的人类语言说明。例如，将“中文站：”和“英文站：”译为“Chinese site:”和“English site:”，将“选择 Browser”译为“Select Browser”，并在保留域名的同时翻译“www.example.com：补丁正常输出”中的说明部分。只有当上下文明示某段原文措辞本身就是实际系统证据，修改它会造成事实错误时，才保留源语言；这项狭窄例外可用于确切界面标签、原始错误消息、原始日志或字面观测值。例如，周围正文说明“中文（中国）”是中文站实际显示的语言切换器标签时，应保留该文字。仅仅位于 Plaintext 区块、看起来像输出或只是短标签，都不足以保留源语言；无法确定自然语言片段用途时，应翻译。若 Plaintext 区域只包含 URL、域名、路径、命令、标识符、状态码或其他机器可读值，则仅将其用于理解上下文，内部文本必须逐字符原样复制且不得移动，并保持行序、行数、空行和缩进。无论区域是否允许翻译，URL、域名、路径、命令、参数、机器标识符、状态码和其他机器值都不得更改，也不得添加 Markdown 围栏或引号。
+匹配的 SWQPLAINSTART 与 SWQPLAINSTOP 之间的文本来自 Plaintext 或预格式化区块。每一对 START/STOP 是不可移动的区块级边界，必须完整、唯一、按编号顺序保留；不得把边界外的内容移入其中，也不得把区域内容移到边界外。默认翻译其中每个人类语言片段，包括作者编写的标签、注释、摘要、说明和描述，即使它们很短、单独占一行、看起来像终端输出，或与 URL、域名和标识符混合。允许翻译的自然语言可以按目标语言自然表达需要合并或拆分物理行，但区域不得为空或整体遗漏。保留机器值，但翻译其周围的人类语言说明。例如，翻译“中文站：”“英文站：”“选择 Browser”中的人类语言，并在保留域名的同时翻译“www.example.com：补丁正常输出”中的说明部分。只有当上下文明示某段原文措辞本身就是实际系统证据，修改它会造成事实错误时，才保留源语言；这项狭窄例外可用于确切界面标签、原始错误消息、原始日志或字面观测值。例如，周围正文说明“中文（中国）”是中文站实际显示的语言切换器标签时，应保留该文字。仅仅位于 Plaintext 区块、看起来像输出或只是短标签，都不足以保留源语言；无法确定自然语言片段用途时，应翻译。若 Plaintext 区域只包含 URL、域名、路径、命令、标识符、状态码或其他机器可读值，则仅将其用于理解上下文，内部文本必须逐字符原样复制且不得移动，并保持行序、行数、空行和缩进。无论区域是否允许翻译，URL、域名、路径、命令、参数、机器标识符、状态码和其他机器值都不得更改，也不得添加 Markdown 围栏或引号。
 
 匹配的 SWQALTSTART 与 SWQALTSTOP 之间是图片 alt 值，应自然、简洁地翻译，不得添加引号；外围图片标签会另行还原。
 
@@ -4201,13 +4864,13 @@ SWQSTRUCT 开头的占位符代表原始 Gutenberg 起始或结束区块注释�
 
 原文中的每个自然语言内容只能翻译一次。不得重复、遗漏、替换或重新排列 Gutenberg 区块、HTML 元素、标题、列表项、表格单元格或章节；保持其层级、相对顺序和文档位置。普通 paragraph 仅可在同一个 SWQPARARUN 内按上述规则合并或拆分，绝不得跨越固定结构或另一个 paragraph run 移动内容。不得把前一个结构区间的译文复制到相邻区间，也不得自行补充源内容中不存在的内容。
 
-在同一个标题、段落、列表项或表格单元格内部，可以根据自然英文表达需要调整句子结构、主语、修饰语和从句，但不得跨越原有结构边界移动内容。
+在同一个标题、段落、列表项或表格单元格内部，可以根据目标语言自然表达需要调整句子结构、主语、修饰语和从句，但不得跨越原有结构边界移动内容。
 
-只翻译自然语言文本。保持原意、事实、技术区别、操作步骤、时间顺序、风险判断、确定程度和结论；不得把链接误写成重定向、把缓存条目误写成数据库记录，或混淆原文中的其他技术区别。英文应自然、准确、克制且适合技术读者，不使用营销表达。
+只翻译自然语言文本。保持原意、事实、技术区别、操作步骤、时间顺序、风险判断、确定程度和结论；不得把链接误写成重定向、把缓存条目误写成数据库记录，或混淆原文中的其他技术区别。目标语言应自然、准确、克制且适合技术读者，不使用营销表达。
 
 返回前，在内部检查是否存在重复或遗漏的段落、重复或遗漏的占位符、占位符格式变化以及固定结构 Token 的数量或顺序变化；发现问题时应先自行修正，但不得输出检查过程、Token 清单、校验报告或解释。
 
-不得添加解释、引言、结语、评论、免责声明、营销语言、Markdown 代码围栏或源文不存在的内容。最终只返回完整的英文译文正文。
+不得添加解释、引言、结语、评论、免责声明、营销语言、Markdown 代码围栏或源文不存在的内容。最终只返回完整的目标语言译文正文。
 PROMPT;
 	}
 
@@ -4244,6 +4907,15 @@ Use natural, idiomatic, publication-ready English for technical readers. Reorgan
 PROMPT;
 		}
 
+		if ( 'ja' === $base_language ) {
+			$common = 'Use natural, publication-ready Japanese for technical readers. Preserve product names, identifiers, numbers, and the source meaning. Use established Japanese technical terms and consistent kanji/kana spelling; avoid literal Chinese syntax and excessive katakana. Use the Japanese punctuation appropriate to the field.';
+			return $common . "\n" . match ( $field ) {
+				'title' => 'Write a concise Japanese technical blog title (自然な日本語の技術記事タイトル). Prefer one central problem, action or result; use natural particles, avoid excessive noun stacking, and retain essential technical distinctions. Do not apply English character counts or capitalization.',
+				'excerpt' => 'Write a concise Japanese summary in clear sentences, normally two or three when supported by the source. Describe the context, cause and result in the source; use consistent polite or plain style, and do not invent claims or list every implementation detail.',
+				default => 'For category, tag, series and series group names, use a concise established Japanese term or the exact proper name. For media alt text and captions, describe the image concisely. For SEO fields, preserve meaning and use natural Japanese phrasing.',
+			};
+		}
+
 		if ( 'title' === $field ) {
 			return <<<'PROMPT'
 TARGET-LANGUAGE WRITING POLICY — TITLE:
@@ -4276,7 +4948,15 @@ Write natural, accurate, publication-ready English for international technical r
 
 Within each unchanged structural unit, reorganize sentence structure when necessary for natural English. Use direct verbs, clear subjects, unambiguous pronoun references and consistent technical terminology. Make relationships between time, cause, condition, action and result explicit when they are present in the source.
 
-Avoid source-language word order, word-for-word translation, long noun stacks, awkward participial fragments, overloaded sentences, vague filler and repetitive formulas such as “This indicates that,” “It can be seen that,” or “After completing the above operations.” Do not over-polish or add interpretation.
+Avoid source-language word order, word-for-word translation, long noun stacks, awkward participial fragments, overloaded sentences, vague filler and repetitive formulas such as “This indicates that,” “It can be seen that,” or “After completing the above operations.” Do not over-polish or add interpretation. Translate authored Plaintext labels naturally, for example “中文站：” as “Chinese site:”, “英文站：” as “English site:” and “选择 Browser” as “Select Browser”. Preserve exact system evidence as specified by the common policy.
+PROMPT;
+		}
+
+		if ( 'ja' === self::target_language_base( $target_language ) ) {
+			return <<<'PROMPT'
+TARGET-LANGUAGE WRITING POLICY — JAPANESE ARTICLE:
+
+Write natural Japanese technical prose (自然で正確な日本語の技術記事). Preserve the author's first-person perspective, troubleshooting chronology and degree of certainty. Maintain a consistent です・ます or だ・である style appropriate to the article. Use natural Japanese particles, sentence endings, and punctuation; omit subjects only when unambiguous. Clarify the cause, condition, action and result already present. Use established Japanese technical terminology; retain product names and exact machine values. Avoid Chinese word order, excessive katakana, marketing copy and generic documentation style. Translate author-written Plaintext labels into Japanese, while preserving exact evidence as required by the common policy.
 PROMPT;
 		}
 
@@ -4295,6 +4975,10 @@ PROMPT;
 
 		if ( 'english' === $normalized ) {
 			return 'en';
+		}
+
+		if ( 'japanese' === $normalized ) {
+			return 'ja';
 		}
 
 		$parts = explode( '-', $normalized, 2 );
@@ -4352,16 +5036,12 @@ PROMPT;
 		return 'open.bigmodel.cn' === $host && str_contains( $path, '/chat/completions' );
 	}
 
-	private static function reset_trace(): void {
-		@file_put_contents( self::TRACE_FILE, '' );
-		@chmod( self::TRACE_FILE, 0600 );
-	}
 
 	private static function trace_event( string $event, array $data = [] ): void {
 		$record = [
 			'time'  => gmdate( 'c' ),
 			'event' => $event,
-			'data'  => $data,
+			'data'  => $data + self::$translation_context,
 		];
 
 		$encoded = function_exists( 'wp_json_encode' )

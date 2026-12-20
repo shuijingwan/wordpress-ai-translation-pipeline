@@ -35,7 +35,7 @@ $expected = [ $a, $b, $c ];
 $source = $a . "\n" . $b . "\n" . $c;
 $map = [ $b => '<code>curl</code>' ];
 
-check( count( $GLOBALS['filters'] ) === 4, 'MU Plugin boot registers all filters' );
+check( array_column( $GLOBALS['filters'], 0 ) === [ 'http_request_args', 'http_response', 'pre_http_request', 'wp_register_ability_args', 'rest_endpoints', 'slytranslate_default_model_slug', 'plugins_loaded' ], 'MU Plugin registers request guards and unified WordPress entry points' );
 check( true === invoke_private( 'validate_protected_tokens', $source, $expected, $source, $map, $source ), 'valid count, uniqueness, and order' );
 
 $recoverable = $a . "\n" . $c;
