@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.8
+ * Version: 2026.12.20.9
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -2402,7 +2402,7 @@ final class SWQ_AI_Translation_Pipeline {
 
 	/** Native word-count checks use letter runs; ICU can identify actual word boundaries in unspaced scripts. */
 	private static function validate_unspaced_field_words( string $source, string $translated, string $to ): bool {
-		if ( ! class_exists( 'IntlBreakIterator' ) || ! preg_match( '/^[\p{L}\p{M}]+$/uD', $translated )
+		if ( ! class_exists( 'IntlBreakIterator' ) || ! preg_match( '/^[\p{L}\p{M}\p{N}\p{P}\p{Zs}]+$/uD', $translated )
 			|| ! preg_match( '/[\p{Han}\p{Hiragana}\p{Katakana}\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}]/u', $translated ) ) {
 			return false;
 		}
@@ -2410,15 +2410,19 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! $words || ! $words->setText( $translated ) ) {
 			return false;
 		}
+		$script = '[\p{Han}\p{Hiragana}\p{Katakana}\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}]';
 		$words->first();
-		$boundary = $words->next();
-		if ( IntlBreakIterator::DONE === $boundary || $boundary <= 0 || $boundary >= strlen( $translated ) ) {
-			return false;
+		while ( IntlBreakIterator::DONE !== ( $boundary = $words->next() ) && $boundary < strlen( $translated ) ) {
+			$before = substr( $translated, 0, $boundary );
+			$after  = substr( $translated, $boundary );
+			if ( ! preg_match( '/' . $script . '\p{M}*$/uD', $before ) || ! preg_match( '/^' . $script . '/u', $after ) ) {
+				continue;
+			}
+			// Split at one real word boundary inside unspaced text for validation only.
+			// Keep the original output, numbers and punctuation entirely intact.
+			return ! is_wp_error( SlyTranslate\TranslationValidator::validate( $source, $before . ' ' . $after, $to ) );
 		}
-		// A real ICU word boundary is used only in the validation copy. The approved
-		// text is unchanged and all other native validation rules still execute.
-		$validation_text = substr( $translated, 0, $boundary ) . ' ' . substr( $translated, $boundary );
-		return ! is_wp_error( SlyTranslate\TranslationValidator::validate( $source, $validation_text, $to ) );
+		return false;
 	}
 
 	/**
