@@ -15,3 +15,5 @@
 生产域名配置数据库实际记录三门语言，但日语 Host 在普通前台 PHP 请求的 init 阶段从 W3TC Redis 命中旧两语言 `polylang` option 及旧语言 transient。既有 `w3tc-polylang-domain-fix.php` 已动态读取 Polylang domain 配置，不需要新增固定日语分支。缓存仓库独立 checkpoint `890e3c4273c3d72229f58da068f0a38ee36a912a` 将 Polylang 域名/语言配置及 WPCode 编译片段更新所需的特定缓存组跨 Host 失效纳入正式共享机制；实际 W3TC 2.11.1 Redis 四 Host 共十组验证通过。
 
 术语任务增设显式 `repair`（仅已正常返回但字段校验失败的译文进行一次定向修复，未知或传输失败不自动重放）、`recover`（仅已记录的应用失败进行无模型的重新验证和应用），最终 `verify` 还检查实际正式译名、系列分组及当前源对象覆盖，而非单纯初始计数。受控实际 Connector 验证仅一个已返回错误字段产生一次模拟请求，未知结果不重放。历史任务仅公开中文原创且未生成的文章，区分既有公开译文、已有未发布有效译文、异常及失败。按实际日期、ID 入原生 WP-Cron 串行队列，保存既有原生队列 job ID，拒绝重复活跃任务，已失败或取消需明确恢复操作。`tests/p5-history-integration.php` 已通过真实 WP-Cron 顺序、重复、失败和恢复验证，全部 HTTP 拦截。本轮不会执行历史翻译入口。
+
+术语真实生成期间实证 SlyTranslate 原生低信息检测把无空格文字的连续 Unicode 字母误视为单个词。生产已有 ICU，P5 仅在原生 `invalid_translation_low_information` 且输出为无空格自然文字时，使用目标语言 ICU 的真实词边界制作校验副本，重新执行原生全部规则，实际译文不插任何空格。`tests/p5-field-segmentation-integration.php` 在启用本地同类 PHP intl 的真实 WordPress/SlyTranslate 环境中验证中日两种书写系统，真实低信息及 URL 漂移仍拒绝。P1 最终 142 项集成检查、177 个模拟 Sol 请求通过。P5 原生 WP-Cron 历史队列、系列、术语恢复和缓存回归另有独立证据。

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.7
+ * Version: 2026.12.20.8
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -2361,6 +2361,11 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( is_wp_error( $validation ) ) {
 			$error_code = (string) $validation->get_error_code();
 
+			if ( 'invalid_translation_low_information' === $error_code && self::validate_unspaced_field_words( $source, $translated, $to ) ) {
+				self::trace_event( 'field_word_segmentation_validated', [ 'field' => $field, 'unit_id' => $unit_id ] );
+				return $translated;
+			}
+
 			if ( self::is_field_assistant_false_positive( $error_code, $source, $translated ) ) {
 				self::trace_event(
 					'field_assistant_validation_false_positive_bypassed',
@@ -2393,6 +2398,27 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 
 		return $translated;
+	}
+
+	/** Native word-count checks use letter runs; ICU can identify actual word boundaries in unspaced scripts. */
+	private static function validate_unspaced_field_words( string $source, string $translated, string $to ): bool {
+		if ( ! class_exists( 'IntlBreakIterator' ) || ! preg_match( '/^[\p{L}\p{M}]+$/uD', $translated )
+			|| ! preg_match( '/[\p{Han}\p{Hiragana}\p{Katakana}\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}]/u', $translated ) ) {
+			return false;
+		}
+		$words = IntlBreakIterator::createWordInstance( str_replace( '-', '_', $to ) );
+		if ( ! $words || ! $words->setText( $translated ) ) {
+			return false;
+		}
+		$words->first();
+		$boundary = $words->next();
+		if ( IntlBreakIterator::DONE === $boundary || $boundary <= 0 || $boundary >= strlen( $translated ) ) {
+			return false;
+		}
+		// A real ICU word boundary is used only in the validation copy. The approved
+		// text is unchanged and all other native validation rules still execute.
+		$validation_text = substr( $translated, 0, $boundary ) . ' ' . substr( $translated, $boundary );
+		return ! is_wp_error( SlyTranslate\TranslationValidator::validate( $source, $validation_text, $to ) );
 	}
 
 	/**
