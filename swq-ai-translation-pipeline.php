@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.5
+ * Version: 2026.12.20.6
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -406,6 +406,74 @@ final class SWQ_AI_Translation_Pipeline {
 			return $text;
 		}
 		return self::with_translation_model( $input, static fn() => self::translate_field_value( $text, $to, $from, $field, $field, 0, $hint ) );
+	}
+
+	/** Translate a bounded batch of independent taxonomy fields through the same verified transport. */
+	public static function translate_term_units( array $units, string $to, string $from, array $input = [] ) {
+		if ( ! $units || count( $units ) > 256 || $to === $from || '' === $to || '' === $from ) {
+			return new WP_Error( 'swq_term_batch_invalid', 'Provide 1–256 unique taxonomy fields and different languages.' );
+		}
+		$sources = [];
+		foreach ( $units as $unit ) {
+			$id = $unit['id'] ?? null;
+			$text = $unit['text'] ?? null;
+			$field = $unit['field'] ?? null;
+			if ( ! is_string( $id ) || ! preg_match( '/^[1-9][0-9]*:(?:name|description)$/D', $id ) || isset( $sources[$id] ) || ! is_string( $text ) || '' === trim( $text ) || ! in_array( $field, [ 'name', 'description' ], true ) || ! str_ends_with( $id, ':' . $field ) ) {
+				return new WP_Error( 'swq_term_batch_invalid', 'Invalid or duplicate taxonomy field identity.' );
+			}
+			$sources[$id] = $unit;
+		}
+		$payload = wp_json_encode( array_values( $sources ), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		if ( ! is_string( $payload ) ) {
+			return new WP_Error( 'swq_term_batch_invalid', 'The taxonomy fields could not be encoded.' );
+		}
+		$prompt = self::build_field_prompt( '', 'taxonomy JSON batch', $to ) . "\n\n" . self::URL_RULE . "\n" .
+			'The input is one JSON array of independent taxonomy fields. Return exactly one JSON array of objects with the original string id and translated string text, no other keys. Each id must occur exactly once; keep the input order and all ids unchanged. Translate every text value independently. A name is a concise taxonomy label; a description is natural prose. Preserve product names, identifiers and URLs; legitimate unchanged names and target-language Han characters are allowed. Use the normal target-language name for each concept without introducing extra qualifiers or reconciling distinct names. Do not combine or omit entries. The JSON structure is mandatory; do not use Markdown fences.';
+		$previous_context = self::$translation_context;
+		self::$translation_context = [ 'taxonomy_batch' => hash( 'sha256', $payload ), 'target_language' => $to, 'unit_count' => count( $sources ) ];
+		try {
+			return self::with_translation_model( $input, static function () use ( $payload, $to, $from, $prompt, $sources ) {
+				$raw = self::translate_raw( $payload, $to, $from, $prompt );
+				if ( is_wp_error( $raw ) ) {
+					return $raw;
+				}
+				$rows = json_decode( self::unwrap_model_output( (string) $raw ), true );
+				if ( ! is_array( $rows ) || ! array_is_list( $rows ) ) {
+					return new WP_Error( 'swq_term_batch_response', 'The model response is not a JSON list.' );
+				}
+				$results = [];
+				foreach ( $rows as $row ) {
+					$id = $row['id'] ?? null;
+					$text = $row['text'] ?? null;
+					if ( ! is_array( $row ) || count( $row ) !== 2 || ! is_string( $id ) || ! isset( $sources[$id] ) || isset( $results[$id] ) || ! is_string( $text ) ) {
+						return new WP_Error( 'swq_term_batch_response', 'The model response contains an unknown, malformed or duplicate identity.' );
+					}
+					$results[$id] = $text;
+				}
+				$valid = [];
+				$errors = [];
+				foreach ( $sources as $id => $unit ) {
+					if ( ! isset( $results[$id] ) ) {
+						$errors[$id] = 'swq_term_batch_missing_id';
+						continue;
+					}
+					$text = $results[$id];
+					if ( 'name' === $unit['field'] && ( preg_match( '/[\r\n]/', $text ) || self::char_length( $text ) > 200 ) ) {
+						$errors[$id] = 'swq_term_batch_invalid_name';
+						continue;
+					}
+					$validated = self::validate_field_value( $unit['text'], $text, $to, 'taxonomy_' . $unit['field'], $id, 0 );
+					if ( is_wp_error( $validated ) ) {
+						$errors[$id] = $validated->get_error_code();
+					} else {
+						$valid[$id] = $validated;
+					}
+				}
+				return [ 'translations' => $valid, 'errors' => $errors ];
+			} );
+		} finally {
+			self::$translation_context = $previous_context;
+		}
 	}
 
 	private static function translation_callbacks(): array {

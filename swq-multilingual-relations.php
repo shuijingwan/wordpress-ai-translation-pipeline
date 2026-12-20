@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.4
+ * Version: 2026.12.20.5
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -13,6 +13,9 @@ final class SWQ_Multilingual_Relations {
 	private const ALIASES = 'swq_ml_tag_aliases';
 	private const REDIRECTS = 'swq_ml_tag_redirects';
 	private static bool $locked = false;
+	private const SERIES_SOURCE_ORDER = '_swq_ml_series_source_order';
+	private static array $series_orders = [];
+	private static bool $ordering_series = false;
 
 	/** Serialize our mutation paths across requests and hosts on this database. */
 	public static function locked( callable $callback ) {
@@ -367,8 +370,8 @@ final class SWQ_Multilingual_Relations {
 	}
 
 	/** Resolve a term, with no placeholder creation and no language reassignment. */
-	public static function resolve_term( int $id, string $to, string $from, ?string $translated_name = null ) {
-		return self::locked( static function () use ( $id, $to, $from, $translated_name ) {
+	public static function resolve_term( int $id, string $to, string $from, ?string $translated_name = null, ?string $translated_description = null ) {
+		return self::locked( static function () use ( $id, $to, $from, $translated_name, $translated_description ) {
 			if ( $error = self::pending_error() ) {
 				return $error;
 			}
@@ -431,7 +434,7 @@ final class SWQ_Multilingual_Relations {
 			if ( ! $matches ) {
 				$description = '';
 				if ( '' !== trim( $term->description ) ) {
-					$description = self::translate( $term->description, $to, $from, '', $term->taxonomy . '_description' );
+					$description = $translated_description ?? self::translate( $term->description, $to, $from, '', $term->taxonomy . '_description' );
 					if ( is_wp_error( $description ) ) {
 						return $description;
 					}
@@ -472,6 +475,9 @@ final class SWQ_Multilingual_Relations {
 			$group = self::group( 'term', $id );
 			if ( is_wp_error( $group ) || ! isset( $group[$to] ) ) {
 				return is_wp_error( $group ) ? $group : new WP_Error( 'swq_ml_group_verify_failed', 'Target term is missing after resolution.' );
+			}
+			if ( 'series' === $term->taxonomy && isset( $group[self::CANONICAL_TAG_LANGUAGE] ) && $to !== self::CANONICAL_TAG_LANGUAGE ) {
+				update_term_meta( $group[$to], self::SERIES_SOURCE_ORDER, (int) $group[self::CANONICAL_TAG_LANGUAGE] );
 			}
 			return self::resolve_series_membership( $term, $group[$to], $from, $to );
 		} );
@@ -598,8 +604,10 @@ final class SWQ_Multilingual_Relations {
 			if ( ! hash_equals( $plan['id'], $approved_plan ) ) {
 				return new WP_Error( 'swq_ml_series_plan_changed', 'Series order changed; obtain a new preview.' );
 			}
+			$changed = false;
 			foreach ( $expected as $position => $id ) {
 				if ( (int) get_post_meta( $id, $key, true ) === $position + 1 ) { continue; }
+				$changed = true;
 				if ( ! set_series_order( $target, $id, $position + 1, true ) ) {
 					return new WP_Error( 'swq_ml_series_order_failed', 'PublishPress could not set the series part; obtain a new preview to resume.', [ 'post_id' => $id ] );
 				}
@@ -609,9 +617,127 @@ final class SWQ_Multilingual_Relations {
 					return new WP_Error( 'swq_ml_series_order_verify_failed', 'Series numbering did not match the source sequence; preview again.' );
 				}
 			}
+			if ( $changed ) {
+				do_action( 'swq_multilingual_relations_changed', 'post', $expected );
+			}
 			$plan['status'] = 'verified';
 			return $plan;
 		} );
+	}
+
+	/** Changes to native Series parts are collected once per request, after all native edits. */
+	public static function queue_series_order( int $series_id ): void {
+		if ( self::$ordering_series || ! function_exists( 'pll_get_term_translations' ) || 'series' !== ( get_term( $series_id )->taxonomy ?? '' ) ) {
+			return;
+		}
+		$members = pll_get_term_translations( $series_id );
+		$source = (int) ( $members[self::CANONICAL_TAG_LANGUAGE] ?? 0 );
+		if ( ! $source ) {
+			return;
+		}
+		foreach ( $members as $language => $member ) {
+			if ( (int) $member !== $source && (int) get_term_meta( $member, self::SERIES_SOURCE_ORDER, true ) === $source ) {
+				self::$series_orders[$source][$language] = true;
+			}
+		}
+	}
+
+	public static function series_part_changed( $meta_id, int $post_id, string $key ): void {
+		if ( preg_match( '/^_series_part_([1-9][0-9]*)$/D', $key, $matches ) ) {
+			self::queue_series_order( (int) $matches[1] );
+		}
+	}
+
+	public static function series_visibility_changed( string $new, string $old, WP_Post $post ): void {
+		if ( $new === $old || 'post' !== $post->post_type || ! function_exists( 'ppseries_is_counted_series_post' ) ) {
+			return;
+		}
+		$terms = wp_get_object_terms( $post->ID, 'series', [ 'fields' => 'ids', 'lang' => '' ] );
+		foreach ( is_array( $terms ) ? $terms : [] as $id ) {
+			if ( is_numeric( $id ) ) {
+				self::queue_series_order( (int) $id );
+			}
+		}
+	}
+
+	public static function synchronize_series_orders(): void {
+		if ( self::$ordering_series || ! self::$series_orders ) {
+			return;
+		}
+		self::$ordering_series = true;
+		try {
+			foreach ( self::$series_orders as $source => $languages ) {
+				foreach ( array_keys( $languages ) as $language ) {
+					$preview = self::series_order( (int) $source, $language );
+					$result = is_wp_error( $preview ) ? $preview : self::series_order( (int) $source, $language, $preview['id'] );
+					if ( is_wp_error( $result ) ) {
+						error_log( sprintf( 'SWQ series order needs review: source=%d language=%s code=%s', $source, $language, $result->get_error_code() ) );
+					}
+				}
+			}
+		} finally {
+			self::$series_orders = [];
+			self::$ordering_series = false;
+		}
+	}
+
+	/** Keep publication dates independent during managed translation saves. */
+	public static function run_without_date_sync( callable $callback ) {
+		$options = PLL()->options;
+		$sync = (array) $options['sync'];
+		if ( ! in_array( 'post_date', $sync, true ) ) {
+			return $callback();
+		}
+		$options->set( 'sync', array_values( array_diff( $sync, [ 'post_date' ] ) ) );
+		try {
+			return $callback();
+		} finally {
+			$options->set( 'sync', $sync );
+		}
+	}
+
+	/** Scope the native date synchronization to protect generated target posts when published. */
+	public static function protect_generated_post_dates(): void {
+		$sync = function_exists( 'PLL' ) ? ( PLL()->sync ?? null ) : null;
+		if ( ! is_object( $sync ) || 10 !== has_action( 'pll_save_post', [ $sync, 'pll_save_post' ] ) ) {
+			return;
+		}
+		remove_action( 'pll_save_post', [ $sync, 'pll_save_post' ], 10 );
+		add_action( 'pll_save_post', static function ( $id, $post, $translations ) use ( $sync ) {
+			$save = static fn() => $sync->pll_save_post( $id, $post, $translations );
+			if ( 'post' === $post->post_type && ( self::$locked || ( pll_get_post_language( $id ) !== self::CANONICAL_TAG_LANGUAGE && get_post_meta( $id, '_slytranslate_generated', true ) ) ) ) {
+				return self::run_without_date_sync( $save );
+			}
+			return $save();
+		}, 10, 3 );
+	}
+
+	/** Deterministic production history preview, using the original source language and actual groups. */
+	public static function history_preview( string $target, int $limit = 50 ) {
+		$source = self::CANONICAL_TAG_LANGUAGE;
+		if ( $target === $source || ! in_array( $target, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) {
+			return new WP_Error( 'swq_history_language', 'Specify a registered target language other than the canonical original.' );
+		}
+		$ids = get_posts( [ 'post_type' => 'post', 'post_status' => 'publish', 'lang' => $source, 'posts_per_page' => -1, 'fields' => 'ids', 'orderby' => [ 'date' => 'ASC', 'ID' => 'ASC' ], 'update_post_meta_cache' => false, 'update_post_term_cache' => false ] );
+		$pending = [];
+		$anomalies = [];
+		$complete = 0;
+		foreach ( $ids as $id ) {
+			$group = self::group( 'post', (int) $id );
+			if ( is_wp_error( $group ) ) {
+				$anomalies[(int) $id] = $group->get_error_code();
+				continue;
+			}
+			if ( isset( $group[$target] ) ) {
+				if ( in_array( get_post_status( $group[$target] ), [ 'publish', 'draft', 'pending', 'future', 'private' ], true ) ) { ++$complete; }
+				else { $anomalies[(int) $id] = 'existing_target_unavailable'; }
+				continue;
+			}
+			$pending[] = (int) $id;
+		}
+		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ), 'completed' => $complete, 'pending_count' => count( $pending ), 'post_ids' => array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies ];
+		$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
+		return $plan;
 	}
 
 	/** A preview is based only on a confirmed exact target-language name collision. */
@@ -726,6 +852,7 @@ final class SWQ_Multilingual_Relations {
 			if ( ! self::can_merge( $fresh ) ) {
 				return new WP_Error( 'swq_ml_merge_forbidden', 'Insufficient permissions to merge all tags and article relationships.' );
 			}
+			do_action( 'swq_multilingual_tag_merge_prepared', $fresh );
 			if ( ! self::put_option( self::PENDING, $fresh ) ) {
 				return new WP_Error( 'swq_ml_journal_failed', 'The merge journal could not be persisted.' );
 			}
@@ -1118,6 +1245,12 @@ final class SWQ_Multilingual_Relations {
 	}
 }
 
+add_action( 'init', [ SWQ_Multilingual_Relations::class, 'protect_generated_post_dates' ], PHP_INT_MAX );
+add_action( 'added_post_meta', [ SWQ_Multilingual_Relations::class, 'series_part_changed' ], 10, 3 );
+add_action( 'updated_post_meta', [ SWQ_Multilingual_Relations::class, 'series_part_changed' ], 10, 3 );
+add_action( 'deleted_post_meta', [ SWQ_Multilingual_Relations::class, 'series_part_changed' ], 10, 3 );
+add_action( 'transition_post_status', [ SWQ_Multilingual_Relations::class, 'series_visibility_changed' ], PHP_INT_MAX, 3 );
+add_action( 'shutdown', [ SWQ_Multilingual_Relations::class, 'synchronize_series_orders' ], 0 );
 add_filter( 'pll_copy_post_metas', [ SWQ_Multilingual_Relations::class, 'exclude_managed_primary_sync' ], PHP_INT_MAX );
 add_filter( 'pre_insert_term', [ SWQ_Multilingual_Relations::class, 'prevent_untranslated_copy' ], PHP_INT_MAX, 2 );
 
@@ -1224,7 +1357,38 @@ add_filter( 'slytranslate_adapter_candidates', static function ( $candidates ) {
 					if ( pll_is_translated_taxonomy( 'category' ) ) {
 						unset( $data['meta']['_yoast_wpseo_primary_category'] );
 					}
-					$result = parent::create_translation( $source_post_id, $target_lang, $data );
+					$existing_id = (int) ( $group[$target_lang] ?? 0 );
+					$date_source = get_post( $existing_id ?: ( $group['zh'] ?? $source_post_id ) );
+					$managed_type = get_post_type( $source_post_id );
+					$preserve_date = 'post' === $managed_type && $date_source instanceof WP_Post && '0000-00-00 00:00:00' !== $date_source->post_date_gmt && ( $existing_id || 'publish' === $date_source->post_status );
+					$date_filter = static function ( $values, $postarr ) use ( $existing_id, $date_source, $managed_type, $preserve_date ) {
+						if ( ! $preserve_date || $managed_type !== ( $values['post_type'] ?? '' ) ) {
+							return $values;
+						}
+						$id = (int) ( $postarr['ID'] ?? 0 );
+						if ( $existing_id ? $id === $existing_id : ( ! $id && 'draft' === $values['post_status'] ) ) {
+							$values['post_date'] = $date_source->post_date;
+							$values['post_date_gmt'] = $date_source->post_date_gmt;
+							$values['post_modified'] = current_time( 'mysql' );
+							$values['post_modified_gmt'] = current_time( 'mysql', true );
+							if ( $existing_id && 'publish' === $date_source->post_status ) {
+								$values['post_name'] = $date_source->post_name;
+							}
+						}
+						return $values;
+					};
+					add_filter( 'wp_insert_post_data', $date_filter, PHP_INT_MAX, 2 );
+					try {
+						$result = SWQ_Multilingual_Relations::run_without_date_sync( fn() => parent::create_translation( $source_post_id, $target_lang, $data ) );
+					} finally {
+						remove_filter( 'wp_insert_post_data', $date_filter, PHP_INT_MAX );
+					}
+					if ( ! is_wp_error( $result ) && $preserve_date ) {
+						$saved = get_post( $result );
+						if ( ! $saved || $saved->post_date !== $date_source->post_date || $saved->post_date_gmt !== $date_source->post_date_gmt ) {
+							return new WP_Error( 'swq_ml_publication_date_drift', 'The managed target publication date differs from its required date.', [ 'translated_post_id' => $result ] );
+						}
+					}
 					if ( is_wp_error( $result ) ) {
 						return $result;
 					}
@@ -1277,6 +1441,19 @@ add_filter( 'rest_endpoints', static function ( array $endpoints ): array {
 add_action( 'template_redirect', [ SWQ_Multilingual_Relations::class, 'redirect_deleted_tag' ], 1 );
 
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	WP_CLI::add_command( 'swq multilingual history', static function ( $args, $options ) {
+		$plan = SWQ_Multilingual_Relations::history_preview( $options['target'] ?? '', (int) ( $options['limit'] ?? 50 ) );
+		if ( is_wp_error( $plan ) ) { WP_CLI::error( $plan->get_error_message() ); }
+		if ( isset( $options['execute'] ) ) {
+			if ( ( $options['plan'] ?? '' ) !== $plan['id'] || ! $plan['post_ids'] || $plan['anomalies'] ) {
+				WP_CLI::error( 'A matching preview, eligible posts and resolved source anomalies are required.' );
+			}
+			$result = SWQ_AI_Translation_Pipeline::translate_bulk( [ 'post_ids' => $plan['post_ids'], 'source_language' => $plan['source'], 'target_language' => $plan['target'], 'background' => true, 'model_slug' => 'gpt-6.2-sol' ] );
+			if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+			$plan['queue'] = $result;
+		}
+		WP_CLI::line( wp_json_encode( $plan, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
+	} );
 	WP_CLI::add_command( 'swq multilingual series-order', static function ( $args, $options ) {
 		if ( count( $args ) !== 1 || empty( $options['target'] ) ) {
 			WP_CLI::error( 'Provide a source series ID and --target; optionally --plan=<preview id>.' );

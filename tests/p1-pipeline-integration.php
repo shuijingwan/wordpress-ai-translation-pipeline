@@ -109,6 +109,10 @@ add_filter( 'pre_http_request', static function ( $pre, $args, $url ) use ( &$re
 		$dictionary = [];
 		foreach ( $translations as $key => $values ) { $dictionary[$key] = $values[$lang]; }
 		$output = 'passthrough' === $mode ? $source : strtr( $source, $dictionary );
+		$units = json_decode( $source, true );
+		if ( is_array( $units ) && isset( $units[0]['id'], $units[0]['text'], $units[0]['field'] ) ) {
+			$output = wp_json_encode( array_map( static fn( $u ) => [ 'id' => $u['id'], 'text' => strtr( $u['text'], $dictionary ) ], $units ), JSON_UNESCAPED_UNICODE );
+		}
 		if ( 'bad-body' === $mode && str_contains( $source, 'SWQTRANSLATIONTAILGUARDEND' ) ) {
 			$output = str_replace( 'tag=affiliate', 'tag=wrong', $output );
 		}
@@ -409,6 +413,27 @@ check( 1 === $client_applied['succeeded'] && group_is( $meta_source, [ 'zh' => $
 // Real Connector selects another configured provider while preserving shared content logic.
 $other = source_post( 'other' );
 foreach ( [ 'glm-5.3' => 'en', 'fixture-chat' => 'de' ] as $model => $lang ) { article( rest( 'translate-content', [ 'post_id' => $other, 'target_language' => $lang, 'model_slug' => $model ] ), "$model provider article" ); }
+
+// P5: identity-preserving bulk taxonomy fields use one recorded verified Sol request.
+$before_batch = count( $requests );
+$batch = good( SWQ_AI_Translation_Pipeline::translate_term_units( [ [ 'id' => '1:name', 'text' => '输入法配置', 'field' => 'name' ], [ 'id' => '2:name', 'text' => 'Ubuntu', 'field' => 'name' ], [ 'id' => '3:description', 'text' => '缓存配置说明', 'field' => 'description' ] ], 'ja', 'zh', [ 'model_slug' => 'gpt-6.2-sol' ] ), 'P5 term batch' );
+check( count( $requests ) === $before_batch + 1 && ! $batch['errors'] && $batch['translations'] === [ '1:name' => '入力メソッドの設定', '2:name' => 'Ubuntu', '3:description' => 'キャッシュ設定の説明' ], 'one exact-identity xhigh term batch preserves proper names and independently validates fields' );
+$historical = source_post( 'p5-historical' );
+wp_update_post( [ 'ID' => $historical, 'post_date' => '2001-01-02 03:04:05', 'post_date_gmt' => '2001-01-02 03:04:05', 'post_status' => 'publish', 'edit_date' => true ] );
+$historic_date = get_post( $historical );
+$historical_ja = article( rest( 'translate-content', [ 'post_id' => $historical, 'target_language' => 'ja' ] ), 'historical Japanese draft' );
+$target_date = get_post( $historical_ja );
+check( $target_date->post_date === $historic_date->post_date && $target_date->post_date_gmt === $historic_date->post_date_gmt && strtotime( $target_date->post_modified_gmt ) > strtotime( $historic_date->post_date_gmt ) + 86400 && $target_date->post_status === 'draft', 'historical publication date inherited with real modified time and draft lifecycle' );
+wp_update_post( [ 'ID' => $historical_ja, 'post_status' => 'publish' ] );
+check( get_post_field( 'post_date_gmt', $historical_ja, 'raw' ) === $historic_date->post_date_gmt, 'actual publication preserves inherited historical GMT date' );
+SWQ_Multilingual_Relations::run_without_date_sync( static fn() => wp_update_post( [ 'ID' => $historical_ja, 'post_date' => '2002-01-02 03:04:05', 'post_date_gmt' => '2002-01-02 03:04:05', 'edit_date' => true ] ) );
+$old_target = get_post( $historical_ja );
+article( rest( 'translate-content', [ 'post_id' => $historical, 'target_language' => 'ja', 'overwrite' => true ] ), 'historical overwrite' );
+check( get_post_field( 'post_date_gmt', $historical_ja, 'raw' ) === $old_target->post_date_gmt && get_post_field( 'post_name', $historical_ja, 'raw' ) === $old_target->post_name && get_post_field( 'post_date_gmt', $historical, 'raw' ) === $historic_date->post_date_gmt, 'overwrite preserves actual existing target date/slug and original date' );
+$earlier = source_post( 'p5-earliest' );$same_date = source_post( 'p5-same-date' );
+foreach ( [ $earlier, $same_date ] as $id ) { wp_update_post( [ 'ID' => $id, 'post_date' => '1999-01-01 12:00:00', 'post_date_gmt' => '1999-01-01 12:00:00', 'post_status' => 'publish', 'edit_date' => true ] ); }
+$history = good( SWQ_Multilingual_Relations::history_preview( 'ja', 50 ), 'history preview' );
+check( $history['post_ids'][0] === $earlier && $history['post_ids'][1] === $same_date && ! in_array( $historical, $history['post_ids'], true ), 'history preview uses original publication time then ID and excludes a completed target' );
 $sol = array_filter( $requests, static fn( $r ) => SOL_BASE . '/chat/completions' === $r['url'] );
 check( count( $sol ) > 30 && ! array_filter( $sol, static fn( $r ) => 'gpt-6.2-sol' !== $r['model'] || 'xhigh' !== $r['effort'] || 128000 !== $r['max'] || $r['timeout'] < 600 || false !== $r['stream'] || 0 !== $r['redirection'] || [ 'model', 'messages', 'reasoning_effort', 'max_completion_tokens', 'stream' ] !== $r['keys'] ), 'every actual Sol wire request uses exact model/xhigh/128000/600s/nonstreaming/no redirect' );
 check( ! array_filter( $requests, static fn( $r ) => 'gpt-6.2-sol' !== $r['model'] && 'xhigh' === $r['effort'] ), 'other providers never receive xhigh' );
