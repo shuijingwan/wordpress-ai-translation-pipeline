@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.8
+ * Version: 2026.12.20.9
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -301,7 +301,9 @@ final class SWQ_Multilingual_Relations {
 	}
 
 	private static function exact_terms( string $taxonomy, string $language, string $name, int $parent ) {
-		$args = [ 'taxonomy' => $taxonomy, 'lang' => $language, 'name' => $name, 'hide_empty' => false, 'cache_results' => false, 'fields' => 'ids' ];
+		// WP_Term_Query strips slashes from its sanitized name argument. Protect
+		// literal backslashes in technical identifiers and filesystem paths.
+		$args = [ 'taxonomy' => $taxonomy, 'lang' => $language, 'name' => wp_slash( $name ), 'hide_empty' => false, 'cache_results' => false, 'fields' => 'ids' ];
 		if ( is_taxonomy_hierarchical( $taxonomy ) ) {
 			$args['parent'] = $parent;
 		}
@@ -327,7 +329,7 @@ final class SWQ_Multilingual_Relations {
 	 * fired created_term for the returned ID. The Polylang slug filters supply the
 	 * insertion context without using its unconditional language-assignment wrapper.
 	 */
-	private static function insert_term( string $name, string $taxonomy, string $to, int $parent, string $description ) {
+	private static function insert_term( string $name, string $taxonomy, string $to, int $parent, string $description, string $source_slug ) {
 		$language = PLL()->model->get_language( $to );
 		$language_filter = static fn( $current, $tax ) => $tax === $taxonomy ? $language : $current;
 		$parent_filter = static fn( $current, $tax ) => $tax === $taxonomy ? $parent : $current;
@@ -349,6 +351,11 @@ final class SWQ_Multilingual_Relations {
 				// Core's name check is case-insensitive. A different exact name may
 				// coexist when an unused URL slug is explicitly supplied to Core.
 				$base = sanitize_title( $name );
+				// Core uses a numeric slug for a punctuation-only name. Reuse the
+				// source URL's slug as a base when translated text has no slug form.
+				if ( '' === $base ) {
+					$base = $source_slug;
+				}
 				if ( '' !== $base ) {
 					$max_length = 200 - strlen( $to ) - 1;
 					$base = function_exists( 'wp_truncate_slug' ) ? wp_truncate_slug( $base, $max_length ) : _truncate_post_slug( $base, $max_length );
@@ -455,7 +462,7 @@ final class SWQ_Multilingual_Relations {
 						return $description;
 					}
 				}
-				$inserted = self::insert_term( $raw_name, $term->taxonomy, $to, (int) $parent, (string) $description );
+			$inserted = self::insert_term( $raw_name, $term->taxonomy, $to, (int) $parent, (string) $description, $term->slug );
 				if ( is_wp_error( $inserted ) && 'term_exists' !== $inserted->get_error_code() ) {
 					return $inserted;
 				}

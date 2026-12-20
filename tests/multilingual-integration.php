@@ -161,6 +161,26 @@ $case_target = ok( SWQ_Multilingual_Relations::resolve_term( $case_source, 'ja',
 check( $case_target !== $case_holder && get_term( $case_target )->name === $upper && get_term( $case_holder )->name === $lower && get_term( $case_target )->slug !== get_term( $case_holder )->slug, 'different-case exact names remain separate and obtain valid distinct URLs' );
 check( pll_get_term( $case_source, 'ja' ) === $case_target && ! pll_get_term( $case_holder, 'zh' ), 'case-distinct target never merges or reassigns the other group' );
 
+$technical_name = "$prefix yii\\\\db\\\\Expression";
+$technical_source = term_fixture( "$prefix technical source", 'zh' );
+$first_orphan = term_fixture( wp_slash( $technical_name ), 'ja', 'post_tag', [ 'slug' => "$prefix-technical-orphan-1" ] );
+$second_orphan = term_fixture( wp_slash( $technical_name ), 'ja', 'post_tag', [ 'slug' => "$prefix-technical-orphan-2" ] );
+$technical_target = ok( SWQ_Multilingual_Relations::resolve_term( $technical_source, 'ja', 'zh', $technical_name ), 'resolve name with literal backslashes and orphan candidates' );
+check( get_term( $technical_target )->name === $technical_name && pll_get_term( $technical_source, 'ja' ) === $technical_target, 'exact technical name survives WordPress query unslashing' );
+check( $technical_target === $first_orphan && ! get_term( $second_orphan, 'post_tag' ) && SWQ_Multilingual_Relations::canonical_term( $second_orphan ) === $first_orphan, 'exact technical-name orphan candidates reconcile through the normal Chinese-based merge' );
+$same_technical_source = term_fixture( "$prefix second technical source", 'zh' );
+$technical_reused = ok( SWQ_Multilingual_Relations::resolve_term( $same_technical_source, 'ja', 'zh', $technical_name ), 'merge identical technical name' );
+check( $technical_reused === $technical_target && SWQ_Multilingual_Relations::canonical_term( $same_technical_source ) === $technical_source, 'identical backslash name reuses the actual target and canonical group' );
+
+$symbol_name = strtr( substr( hash( 'sha256', $prefix ), 0, 24 ), '0123456789abcdef', '@@@@@@@@########' );
+check( '' === sanitize_title( $symbol_name ), 'punctuation-only name has no natural slug' );
+$symbol_source = term_fixture( $symbol_name, 'zh', 'post_tag', [ 'slug' => "$prefix-symbol" ] );
+$symbol_en = term_fixture( $symbol_name, 'en', 'post_tag', [ 'slug' => "$prefix-symbol-en" ] );
+ok( SWQ_Multilingual_Relations::link( 'term', [ 'zh' => $symbol_source, 'en' => $symbol_en ] ), 'link punctuation source group' );
+$symbol_ja = ok( SWQ_Multilingual_Relations::resolve_term( $symbol_source, 'ja', 'zh', $symbol_name ), 'create punctuation name with independent URL' );
+check( get_term( $symbol_ja )->name === $symbol_name && '' !== get_term( $symbol_ja )->slug && $symbol_ja !== $symbol_en, 'punctuation label receives a valid slug without altering exact name or foreign member' );
+verify_group( 'term', [ 'zh' => $symbol_source, 'en' => $symbol_en, 'ja' => $symbol_ja ], 'punctuation label exact group' );
+
 // Exact duplicate name across two already complete groups. B-only language survives.
 $collision = "$prefix 同名タグ";
 $az = term_fixture( "$prefix 中文 A", 'zh' ); $ae = term_fixture( "$prefix English A", 'en' );
