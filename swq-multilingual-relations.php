@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.11
+ * Version: 2026.12.21.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -793,10 +793,19 @@ final class SWQ_Multilingual_Relations {
 
 	public static function history_enqueue( string $target, int $limit, string $approved_plan, bool $retry_failed = false, string $history_plan = '' ) {
 		return self::locked( static function () use ( $target, $limit, $approved_plan, $retry_failed, $history_plan ) {
-			$plan = self::history_preview( $target, $limit );
-			if ( is_wp_error( $plan ) ) { return $plan; }
 			$active_run = self::option( 'swq_ml_history_run_' . $target, [] );
 			if ( ( $active_run && 'completed' !== $active_run['status'] && $history_plan !== $active_run['plan'] ) || $limit < 1 ) { return new WP_Error( 'swq_history_coordinator_active', 'Use the active history coordinator rather than a second queue.' ); }
+			if ( '' !== $history_plan ) {
+				// The complete production scope is already frozen. Do not rescan thousands
+				// of source groups twice for every single native queue item.
+				$id = $active_run['ids'][ $active_run['cursor'] ] ?? 0;
+				$source = get_post( $id );
+				if ( ! $active_run || 'running' !== $active_run['status'] || 1 !== $limit || $active_run['plan'] !== $history_plan || ! $source instanceof WP_Post || ! hash_equals( $active_run['source_hash'], self::history_source_identity( $source ) ) || pll_get_post( $id, $target ) ) { return new WP_Error( 'swq_history_scope_changed', 'The next source no longer matches the approved immutable scope.' ); }
+				$plan = [ 'id' => $history_plan, 'target' => $target, 'source' => self::CANONICAL_TAG_LANGUAGE, 'post_ids' => [ $id ], 'last_job' => self::history_job_status( $target ) ];
+			} else {
+				$plan = self::history_preview( $target, $limit );
+				if ( is_wp_error( $plan ) ) { return $plan; }
+			}
 			if ( ! hash_equals( $plan['id'], $approved_plan ) || ! $plan['post_ids'] || 'wp_cron' !== SlyTranslate\TranslationQueue::get_transport() ) { return new WP_Error( 'swq_history_plan_invalid', 'An approved current plan, eligible posts and the serialized WP-Cron transport are required.' ); }
 			$job = $plan['last_job'];
 			if ( $job && ! in_array( $job['status'], [ 'completed', 'cancelled' ], true ) ) { return new WP_Error( 'swq_history_active_job', 'The previous history queue remains active or needs recovery.' ); }
@@ -967,12 +976,10 @@ final class SWQ_Multilingual_Relations {
 						if ( ! self::put_option( $key, $run ) ) { self::history_block( $key, $run, 'history_progress_save' ); return; }
 						continue;
 					}
-					$preview = self::history_preview( $target, 1 );
-					if ( is_wp_error( $preview ) || [ $id ] !== $preview['post_ids'] ) { self::history_block( $key, $run, 'history_order_changed' ); return; }
 					$run['source_hash'] = self::history_source_identity( $source );
 					$run['source_group'] = $group;
 					if ( ! self::put_option( $key, $run ) ) { self::history_block( $key, $run, 'history_progress_save' ); return; }
-					$queued = self::history_enqueue( $target, 1, $preview['id'], ! empty( $run['retry_failed'] ), $run['plan'] );
+					$queued = self::history_enqueue( $target, 1, $run['plan'], ! empty( $run['retry_failed'] ), $run['plan'] );
 					if ( is_wp_error( $queued ) ) { self::history_block( $key, $run, $queued->get_error_code() ); return; }
 					$run['job_id'] = $queued['queue']['job_id'];
 					unset( $run['retry_failed'] );

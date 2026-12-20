@@ -11,3 +11,9 @@ P6-B 复用 P5 的日期/ID 顺序预览与正式 SlyTranslate 队列。`history
 - `php /home/wangqiang/code/wordpress-polylang-w3tc-cache-compat/tests/multilingual-invalidation-test.php`：精确 URL、真实关系缓存组回调及多语言公开状态回归。
 
 生产实例、具体任务与受控恢复点，以及实际费用和剩余范围，仅记录于忽略的私有 `tmp/p6-audit/` 报告。未推送远程仓库。
+
+## P6 生产原生 Cron 调度的定向根因修复
+
+首次完整范围和单篇原生 job 持久化成功，但启动 CLI Cron 后，权威数据库中的协调事件和 worker 事件均丢失，且尚无任何真实 API 请求回执。先安全暂停当前 job，未取消或创建重复 job。真实 WordPress 集成复现 Host 局部陈旧 `alloptions` 缓存导致另一个 Host 已持久化的 `cron` 事件不可见，并被后续原生调度更新覆盖。缓存兼容仓库通过正式 `pre_option_cron` 扩展仅在外部 Cron 或持久对象缓存环境读取权威 WordPress 原生 cron 选项，全部写入仍走原生 WP-Cron API。避免为了每个调度事件全量清理选项缓存。隔离实际 `wp_schedule_single_event` / `wp_unschedule_event` 验证陈旧缓存、真实数据库事件、同站其他事件保留，测试 `tmp/p0-php tests/p6-cron-cache-integration.php tmp/p3-closeout-p0` 通过。
+
+恢复前生产实际 38 项无生成请求运行验收通过。历史协调器直接从原已冻结范围取下一篇，核验当前源文章、目标关系和任务指针，再复用原生入队机制，消除逐篇两次重复全站预览。完整 P1/P6 真实 WordPress 隔离回归再次通过。原生恢复后权威 Cron 数据恰好一个协调事件、一个原 worker、原有 25 个其他事件。完整生产状态留在私有交付报告。
