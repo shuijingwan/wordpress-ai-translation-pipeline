@@ -1,5 +1,5 @@
 <?php
-/** Resumable operator command: wp eval-file tools/multilingual-term-build.php <private-dir> <plan|generate|apply|status|verify> <target> [seed.json|batch-limit]. */
+/** Resumable operator command: wp eval-file tools/multilingual-term-build.php <private-dir> <plan|generate|repair|apply|recover|status|verify> <target> [seed.json|batch-limit]. */
 if ( ! defined( 'WP_CLI' ) || ! WP_CLI || ! class_exists( 'SWQ_Multilingual_Relations' ) || ! class_exists( 'SWQ_AI_Translation_Pipeline' ) ) {
 	throw new RuntimeException( 'Use WP-CLI with the formal translation and relation plugins.' );
 }
@@ -10,6 +10,8 @@ final class SWQ_Term_Build_Command {
 	private array $manifest;
 	private array $translations = [];
 	private array $unresolved = [];
+	private array $repairable = [];
+	private array $repair_attempted = [];
 	private array $results = [];
 	private array $prepared_merges = [];
 	private const SOURCE = 'zh';
@@ -21,7 +23,7 @@ final class SWQ_Term_Build_Command {
 		if ( ! $directory || ! is_dir( $directory ) || ! is_writable( $directory ) || str_starts_with( $directory . '/', rtrim( ABSPATH, '/' ) . '/' ) || 0700 !== ( fileperms( $directory ) & 0777 ) ) {
 			throw new RuntimeException( 'Provide an existing private mode-0700 directory outside the WordPress document root.' );
 		}
-		if ( ! preg_match( '/^[a-z0-9-]+$/D', $target ) || self::SOURCE === $target || ! in_array( $mode, [ 'plan', 'generate', 'apply', 'status', 'verify' ], true ) || ! current_user_can( 'manage_categories' ) ) {
+		if ( ! preg_match( '/^[a-z0-9-]+$/D', $target ) || self::SOURCE === $target || ! in_array( $mode, [ 'plan', 'generate', 'repair', 'apply', 'recover', 'status', 'verify' ], true ) || ! current_user_can( 'manage_categories' ) ) {
 			throw new RuntimeException( 'Invalid mode, target language or operator permissions.' );
 		}
 		$this->dir = $directory;
@@ -38,7 +40,9 @@ final class SWQ_Term_Build_Command {
 			if ( $this->manifest['target'] !== $target || $this->manifest['source'] !== self::SOURCE ) { throw new RuntimeException( 'Manifest identity mismatch.' ); }
 			$this->load_progress();
 			if ( 'generate' === $mode ) { $this->generate( max( 1, (int) ( $extra ?: 8 ) ) ); }
+			if ( 'repair' === $mode ) { $this->repair(); }
 			if ( 'apply' === $mode ) { $this->apply( max( 1, (int) ( $extra ?: 100 ) ) ); }
+			if ( 'recover' === $mode ) { $this->apply( max( 1, (int) ( $extra ?: 100 ) ), true ); }
 			if ( 'verify' === $mode ) { $this->verify(); }
 			$this->status();
 		} finally {
@@ -108,13 +112,19 @@ final class SWQ_Term_Build_Command {
 		$this->translations = $this->manifest['reviewed'];
 		foreach ( glob( $this->dir . '/request-*.json' ) as $path ) {
 			$receipt = $this->read( basename( $path ) );
+			if ( 'repair' === ( $receipt['kind'] ?? '' ) ) {
+				$this->repair_attempted += array_fill_keys( $receipt['units'], true );
+			}
 			if ( 'returned' === $receipt['state'] ) {
 				$this->translations += $receipt['translations'];
 				$this->unresolved += $receipt['errors'];
+				$this->repairable += $receipt['errors'];
 			} else {
 				foreach ( $receipt['units'] as $id ) { $this->unresolved[$id] = $receipt['state'] === 'sent' ? 'unknown_request_outcome' : $receipt['error']; }
 			}
 		}
+		$this->unresolved = array_diff_key( $this->unresolved, $this->translations );
+		$this->repairable = array_diff_key( $this->repairable, $this->translations, $this->repair_attempted );
 		$events = $this->dir . '/events.jsonl';
 		if ( is_file( $events ) ) {
 			foreach ( file( $events, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $line ) {
@@ -168,11 +178,26 @@ final class SWQ_Term_Build_Command {
 		if ( $units ) { $this->request( $units ); }
 	}
 
-	private function request( array $units ): void {
-		$identity = hash( 'sha256', wp_json_encode( $units ) );
+	/** One explicit recovery attempt for returned, invalid fields; never replay unknown billing outcomes. */
+	private function repair(): void {
+		$units = [];
+		foreach ( $this->repairable as $key => $error ) {
+			[ $id, $field ] = explode( ':', $key, 2 );
+			$source = $this->manifest['terms'][(int) $id] ?? null;
+			if ( ! $source || ! in_array( $field, [ 'name', 'description' ], true ) ) { continue; }
+			$state = $this->inspect( $source );
+			if ( is_wp_error( $state ) || $state['target'] ) { continue; }
+			$units[] = [ 'id' => $key, 'text' => $source[$field], 'field' => $field ];
+			if ( count( $units ) >= 256 ) { $this->request( $units, 'repair' ); $units = []; }
+		}
+		if ( $units ) { $this->request( $units, 'repair' ); }
+	}
+
+	private function request( array $units, string $kind = 'generate' ): void {
+		$identity = hash( 'sha256', wp_json_encode( $units ) . ( 'repair' === $kind ? ':repair' : '' ) );
 		$file = 'request-' . $identity . '.json';
 		if ( is_file( $this->dir . '/' . $file ) ) { throw new RuntimeException( 'Refusing to repeat a recorded request identity.' ); }
-		$receipt = [ 'state' => 'sent', 'units' => array_column( $units, 'id' ), 'model' => 'gpt-6.2-sol', 'reasoning' => 'xhigh', 'started' => gmdate( 'c' ) ];
+		$receipt = [ 'state' => 'sent', 'kind' => $kind, 'units' => array_column( $units, 'id' ), 'model' => 'gpt-6.2-sol', 'reasoning' => 'xhigh', 'started' => gmdate( 'c' ) ];
 		$this->write( $file, $receipt );
 		try {
 			$result = SWQ_AI_Translation_Pipeline::translate_term_units( $units, $this->target, self::SOURCE, [ 'model_slug' => 'gpt-6.2-sol' ] );
@@ -187,10 +212,11 @@ final class SWQ_Term_Build_Command {
 		$receipt['state'] = 'returned';$receipt += $result;
 		$this->write( $file, $receipt );
 		$this->translations += $result['translations'];$this->unresolved += $result['errors'];
+		$this->unresolved = array_diff_key( $this->unresolved, $this->translations );
 		WP_CLI::line( 'Translated batch: ' . count( $result['translations'] ) . ' valid fields, ' . count( $result['errors'] ) . ' unresolved.' );
 	}
 
-	private function apply( int $limit ): void {
+	private function apply( int $limit, bool $recover = false ): void {
 		if ( ! in_array( $this->target, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) { throw new RuntimeException( 'Register the target language before applying names.' ); }
 		$pending = get_option( 'swq_ml_pending_tag_merge' );
 		if ( $pending ) {
@@ -209,11 +235,12 @@ final class SWQ_Term_Build_Command {
 		try {
 			foreach ( $this->manifest['terms'] as $source ) {
 				$id = $source['id'];
-				if ( isset( $this->results[$id] ) ) { continue; }
+				$previous = $this->results[$id]['status'] ?? null;
+				if ( 'success' === $previous || ( 'failed' === $previous && ! $recover ) || ( null === $previous && $recover ) ) { continue; }
 				$state = $this->inspect( $source );
 				if ( is_wp_error( $state ) ) { $this->record_term( $id, $state );continue; }
 				if ( ! $state['target'] && ( ! isset( $this->translations[$id . ':name'] ) || ( '' !== trim( $source['description'] ) && ! isset( $this->translations[$id . ':description'] ) ) ) ) { continue; }
-				$name = ! $state['target'] ? $this->translations[$id . ':name'] : ( $this->manifest['reviewed'][$id . ':name'] ?? null );
+				$name = $this->translations[$id . ':name'] ?? null;
 				$description = $this->translations[$id . ':description'] ?? null;
 				$result = SWQ_Multilingual_Relations::resolve_term( $state['canonical'], $this->target, self::SOURCE, $name, $description );
 				$this->record_term( $id, $result, $state['canonical'], (bool) $state['target'] );
@@ -245,6 +272,7 @@ final class SWQ_Term_Build_Command {
 
 	private function verify(): void {
 		$covered = [];
+		$covered_sources = [];
 		$targets = [];
 		$errors = [];
 		foreach ( $this->manifest['terms'] as $source ) {
@@ -257,11 +285,44 @@ final class SWQ_Term_Build_Command {
 				$errors[$id] = is_wp_error( $state ) ? $state->get_error_code() : ( $this->results[$id]['error'] ?? 'missing_or_invalid_target' );
 				continue;
 			}
+			$expected_name = $this->translations[$id . ':name'] ?? null;
+			if ( null !== $expected_name && SWQ_Multilingual_Relations::stored_name( $expected_name, $taxonomy ) !== $target->name ) {
+				$errors[$id] = 'formal_target_name_mismatch';
+				continue;
+			}
+			if ( 'series' === $taxonomy && ! $this->verify_series_groups( $state['canonical'], $target->term_id ) ) {
+				$errors[$id] = 'series_group_mapping_invalid';
+				continue;
+			}
 			$covered[$taxonomy] = ( $covered[$taxonomy] ?? 0 ) + 1;
+			$covered_sources[$taxonomy][$state['canonical']] = true;
 			$targets[$taxonomy][$target->term_id] = true;
 		}
-		$summary = [ 'covered_initial_ids' => $covered, 'unique_targets' => array_map( 'count', $targets ), 'errors' => $errors ];
+		$current = [];
+		$extra_sources = [];
+		foreach ( self::TAXONOMIES as $taxonomy ) {
+			$ids = get_terms( [ 'taxonomy' => $taxonomy, 'lang' => self::SOURCE, 'hide_empty' => false, 'fields' => 'ids', 'cache_results' => false ] );
+			$target_ids = get_terms( [ 'taxonomy' => $taxonomy, 'lang' => $this->target, 'hide_empty' => false, 'fields' => 'ids', 'cache_results' => false ] );
+			if ( is_wp_error( $ids ) || is_wp_error( $target_ids ) ) { throw new RuntimeException( 'Final inventory failed: ' . $taxonomy ); }
+			$uncovered = array_values( array_diff( $ids, array_keys( $covered_sources[$taxonomy] ?? [] ) ) );
+			$current[$taxonomy] = [ 'source' => count( $ids ), 'covered' => count( $ids ) - count( $uncovered ), 'target' => count( $target_ids ), 'unmapped_target_ids' => array_values( array_diff( $target_ids, array_keys( $targets[$taxonomy] ?? [] ) ) ) ];
+			if ( $uncovered ) { $extra_sources[$taxonomy] = $uncovered; }
+		}
+		$summary = [ 'covered_initial_ids' => $covered, 'unique_targets' => array_map( 'count', $targets ), 'current_coverage' => $current, 'uncovered_current_source_ids' => $extra_sources, 'errors' => $errors ];
 		$this->write( 'verification.json', $summary );WP_CLI::line( wp_json_encode( $summary, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE ) );
+	}
+
+	private function verify_series_groups( int $source, int $target ): bool {
+		$source_post = orgseries_group_id( $source, false );
+		if ( ! $source_post ) { return true; }
+		$args = [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ];
+		$source_terms = wp_get_object_terms( $source_post, 'series_group', $args );
+		if ( is_wp_error( $source_terms ) ) { return false; }
+		if ( ! $source_terms ) { return true; }
+		$target_post = orgseries_group_id( $target, false );
+		if ( ! $target_post ) { return false; }
+		$actual = wp_get_object_terms( $target_post, 'series_group', $args );
+		return ! is_wp_error( $actual ) && ! array_diff( array_map( fn( $id ) => pll_get_term( $id, $this->target ), $source_terms ), $actual );
 	}
 }
 try { new SWQ_Term_Build_Command( $args ); } catch ( Throwable $error ) { WP_CLI::error( $error->getMessage() ); }

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.6
+ * Version: 2026.12.20.7
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -452,6 +452,7 @@ final class SWQ_AI_Translation_Pipeline {
 				}
 				$valid = [];
 				$errors = [];
+				$rejected = [];
 				foreach ( $sources as $id => $unit ) {
 					if ( ! isset( $results[$id] ) ) {
 						$errors[$id] = 'swq_term_batch_missing_id';
@@ -460,16 +461,22 @@ final class SWQ_AI_Translation_Pipeline {
 					$text = $results[$id];
 					if ( 'name' === $unit['field'] && ( preg_match( '/[\r\n]/', $text ) || self::char_length( $text ) > 200 ) ) {
 						$errors[$id] = 'swq_term_batch_invalid_name';
+						$rejected[$id] = $text;
 						continue;
 					}
 					$validated = self::validate_field_value( $unit['text'], $text, $to, 'taxonomy_' . $unit['field'], $id, 0 );
 					if ( is_wp_error( $validated ) ) {
-						$errors[$id] = $validated->get_error_code();
+						$code = $validated->get_error_code();
+						if ( 'swq_field_translation_failed' === $code && preg_match( '/\breason=([a-z0-9_]+)\./D', $validated->get_error_message(), $match ) ) {
+							$code = $match[1];
+						}
+						$errors[$id] = $code;
+						$rejected[$id] = $text;
 					} else {
 						$valid[$id] = $validated;
 					}
 				}
-				return [ 'translations' => $valid, 'errors' => $errors ];
+				return [ 'translations' => $valid, 'errors' => $errors, 'rejected' => $rejected ];
 			} );
 		} finally {
 			self::$translation_context = $previous_context;

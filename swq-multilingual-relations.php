@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.5
+ * Version: 2026.12.20.6
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -296,7 +296,7 @@ final class SWQ_Multilingual_Relations {
 		return get_term( $id, $taxonomy );
 	}
 
-	private static function stored_name( string $name, string $taxonomy ): string {
+	public static function stored_name( string $name, string $taxonomy ): string {
 		return wp_unslash( (string) sanitize_term_field( 'name', wp_slash( trim( $name ) ), 0, $taxonomy, 'db' ) );
 	}
 
@@ -722,22 +722,70 @@ final class SWQ_Multilingual_Relations {
 		$pending = [];
 		$anomalies = [];
 		$complete = 0;
+		$unpublished = [];
+		$generated_sources = 0;
 		foreach ( $ids as $id ) {
+			if ( get_post_meta( $id, '_slytranslate_generated', true ) ) {
+				++$generated_sources;
+				continue;
+			}
 			$group = self::group( 'post', (int) $id );
 			if ( is_wp_error( $group ) ) {
 				$anomalies[(int) $id] = $group->get_error_code();
 				continue;
 			}
 			if ( isset( $group[$target] ) ) {
-				if ( in_array( get_post_status( $group[$target] ), [ 'publish', 'draft', 'pending', 'future', 'private' ], true ) ) { ++$complete; }
+				$target_post = get_post( $group[$target] );
+				$valid = $target_post instanceof WP_Post && ( '' === trim( get_post_field( 'post_content', $id, 'raw' ) ) || '' !== trim( $target_post->post_content ) )
+					&& ( '' === trim( get_post_field( 'post_title', $id, 'raw' ) ) || '' !== trim( $target_post->post_title ) );
+				if ( $valid && 'publish' === $target_post->post_status ) { ++$complete; }
+				elseif ( $valid && in_array( $target_post->post_status, [ 'draft', 'pending', 'future', 'private' ], true ) ) { $unpublished[(int) $id] = [ 'id' => $target_post->ID, 'status' => $target_post->post_status ]; }
 				else { $anomalies[(int) $id] = 'existing_target_unavailable'; }
 				continue;
 			}
 			$pending[] = (int) $id;
 		}
-		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ), 'completed' => $complete, 'pending_count' => count( $pending ), 'post_ids' => array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies ];
+		$job = self::history_job_status( $target );
+		$plan = [ 'source' => $source, 'target' => $target, 'source_count' => count( $ids ) - $generated_sources, 'excluded_generated_sources' => $generated_sources, 'completed' => $complete, 'existing_unpublished' => $unpublished, 'pending_count' => count( $pending ), 'post_ids' => array_slice( $pending, 0, max( 1, min( 50, $limit ) ) ), 'anomalies' => $anomalies, 'last_job' => $job ];
 		$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
 		return $plan;
+	}
+
+	private static function history_job_status( string $target ): ?array {
+		$key = 'swq_ml_history_job_' . $target;
+		wp_cache_delete( $key, 'options' );
+		$job_id = get_option( $key );
+		if ( ! is_string( $job_id ) || '' === $job_id ) { return null; }
+		wp_cache_delete( 'slytranslate_queue_job_' . $job_id, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		$job = SlyTranslate\TranslationQueue::get_job_status( $job_id );
+		if ( ! $job ) { return [ 'job_id' => $job_id, 'status' => 'unknown' ]; }
+		return array_intersect_key( $job, array_flip( [ 'job_id', 'status', 'total', 'processed', 'succeeded', 'failed', 'skipped' ] ) );
+	}
+
+	public static function history_enqueue( string $target, int $limit, string $approved_plan, bool $retry_failed = false ) {
+		return self::locked( static function () use ( $target, $limit, $approved_plan, $retry_failed ) {
+			$plan = self::history_preview( $target, $limit );
+			if ( is_wp_error( $plan ) ) { return $plan; }
+			if ( ! hash_equals( $plan['id'], $approved_plan ) || ! $plan['post_ids'] || 'wp_cron' !== SlyTranslate\TranslationQueue::get_transport() ) { return new WP_Error( 'swq_history_plan_invalid', 'An approved current plan, eligible posts and the serialized WP-Cron transport are required.' ); }
+			$job = $plan['last_job'];
+			if ( $job && ! in_array( $job['status'], [ 'completed', 'cancelled' ], true ) ) { return new WP_Error( 'swq_history_active_job', 'The previous history queue remains active or needs recovery.' ); }
+			if ( $job && ( 'cancelled' === $job['status'] || ! empty( $job['failed'] ) || ! empty( $job['skipped'] ) ) && ! $retry_failed ) { return new WP_Error( 'swq_history_retry_confirmation', 'Review the previous native job results before explicitly resuming.' ); }
+			foreach ( _get_cron_array() as $hooks ) {
+				foreach ( $hooks[SlyTranslate\TranslationQueue::WORKER_HOOK] ?? [] as $event ) {
+					$scheduled_id = $event['args'][0] ?? '';
+					if ( ! is_string( $scheduled_id ) || ! $scheduled_id ) { continue; }
+					wp_cache_delete( 'slytranslate_queue_job_' . $scheduled_id, 'options' );
+					$scheduled = SlyTranslate\TranslationQueue::get_job_status( $scheduled_id );
+					if ( $scheduled && $scheduled['target_language'] === $target && ! in_array( $scheduled['status'], [ 'completed', 'cancelled' ], true ) ) { return new WP_Error( 'swq_history_active_job', 'A native translation queue for this target is already scheduled.' ); }
+				}
+			}
+			$result = SWQ_AI_Translation_Pipeline::translate_bulk( [ 'post_ids' => $plan['post_ids'], 'source_language' => $plan['source'], 'target_language' => $target, 'background' => true, 'model_slug' => 'gpt-6.2-sol' ] );
+			if ( is_wp_error( $result ) ) { return $result; }
+			if ( empty( $result['queued'] ) || empty( $result['job_id'] ) ) { return new WP_Error( 'swq_history_queue_missing', 'Native background queue did not confirm the job.' ); }
+			if ( ! self::put_option( 'swq_ml_history_job_' . $target, $result['job_id'] ) ) { return new WP_Error( 'swq_history_job_record_failed', 'Native queue was created; retain the job ID before resuming.', [ 'job_id' => $result['job_id'] ] ); }
+			return $plan + [ 'queue' => $result ];
+		} );
 	}
 
 	/** A preview is based only on a confirmed exact target-language name collision. */
@@ -1445,12 +1493,9 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 		$plan = SWQ_Multilingual_Relations::history_preview( $options['target'] ?? '', (int) ( $options['limit'] ?? 50 ) );
 		if ( is_wp_error( $plan ) ) { WP_CLI::error( $plan->get_error_message() ); }
 		if ( isset( $options['execute'] ) ) {
-			if ( ( $options['plan'] ?? '' ) !== $plan['id'] || ! $plan['post_ids'] || $plan['anomalies'] ) {
-				WP_CLI::error( 'A matching preview, eligible posts and resolved source anomalies are required.' );
-			}
-			$result = SWQ_AI_Translation_Pipeline::translate_bulk( [ 'post_ids' => $plan['post_ids'], 'source_language' => $plan['source'], 'target_language' => $plan['target'], 'background' => true, 'model_slug' => 'gpt-6.2-sol' ] );
+			$result = SWQ_Multilingual_Relations::history_enqueue( $plan['target'], (int) ( $options['limit'] ?? 50 ), $options['plan'] ?? '', isset( $options['retry-failed'] ) );
 			if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
-			$plan['queue'] = $result;
+			$plan = $result;
 		}
 		WP_CLI::line( wp_json_encode( $plan, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
 	} );

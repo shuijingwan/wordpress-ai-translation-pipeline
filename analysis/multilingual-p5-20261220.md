@@ -9,3 +9,9 @@
 隔离验证：`tmp/p0-php tests/p1-pipeline-integration.php tmp/p3-closeout-p0` 141 项通过，176 个模拟 Sol 请求符合正式参数。`tmp/p0-php tests/p5-series-integration.php tmp/p3-closeout-p0` 5 项通过。受控 WP-CLI `eval-file tools/multilingual-term-build.php` 执行 4 源对象两批应用、精确同名合并、重复运行和最终验证，标签 2 个初始 IDs 覆盖至 1 个正式目标，2 级分类完整，0 个付费请求、0 个异常。
 
 操作入口：`wp --user=<operator> eval-file tools/multilingual-term-build.php <private-mode-0700-dir> plan <target> [reviewed-seed.json]`，先生成持久计划，再按需 `generate <target> <batch-count>`，`apply <target> <term-count>`，`verify <target>`。每个请求写入发送/返回/失败回执，已核实译文不会重复付费；未知发送状态或失败需按回执确认。不启动其他历史翻译。完整生产执行材料保存在忽略目录 `tmp/p5-audit/`，实际生产状态以独立交付记录为准。
+
+## P5 生产实测补充根因
+
+生产域名配置数据库实际记录三门语言，但日语 Host 在普通前台 PHP 请求的 init 阶段从 W3TC Redis 命中旧两语言 `polylang` option 及旧语言 transient。既有 `w3tc-polylang-domain-fix.php` 已动态读取 Polylang domain 配置，不需要新增固定日语分支。缓存仓库独立 checkpoint `890e3c4273c3d72229f58da068f0a38ee36a912a` 将 Polylang 域名/语言配置及 WPCode 编译片段更新所需的特定缓存组跨 Host 失效纳入正式共享机制；实际 W3TC 2.11.1 Redis 四 Host 共十组验证通过。
+
+术语任务增设显式 `repair`（仅已正常返回但字段校验失败的译文进行一次定向修复，未知或传输失败不自动重放）、`recover`（仅已记录的应用失败进行无模型的重新验证和应用），最终 `verify` 还检查实际正式译名、系列分组及当前源对象覆盖，而非单纯初始计数。受控实际 Connector 验证仅一个已返回错误字段产生一次模拟请求，未知结果不重放。历史任务仅公开中文原创且未生成的文章，区分既有公开译文、已有未发布有效译文、异常及失败。按实际日期、ID 入原生 WP-Cron 串行队列，保存既有原生队列 job ID，拒绝重复活跃任务，已失败或取消需明确恢复操作。`tests/p5-history-integration.php` 已通过真实 WP-Cron 顺序、重复、失败和恢复验证，全部 HTTP 拦截。本轮不会执行历史翻译入口。
