@@ -33,7 +33,8 @@ if ( 'prepare' === ( $argv[2] ?? '' ) ) {
 	}
 	update_option( 'ultimate_ai_connector_providers', $providers );
 	update_option( 'slytranslate_model_slug', 'gpt-6.2-sol' );
-	update_option( 'slytranslate_meta_translate', '_yoast_wpseo_title _yoast_wpseo_metadesc slim_seo swq_fixture_long_meta' );
+	update_option( 'slytranslate_meta_translate', '_yoast_wpseo_title _yoast_wpseo_metadesc _yoast_wpseo_primary_category slim_seo swq_fixture_long_meta' );
+	update_option( 'slytranslate_meta_clear', '_yoast_wpseo_primary_category' );
 	update_option( 'slytranslate_translate_terms', '1' );
 	update_option( 'slytranslate_new_post', '0' );
 	$plugin = 'ultimate-ai-connector-compatible-endpoints/ultimate-ai-connector-compatible-endpoints.php';
@@ -58,6 +59,10 @@ $translations = [
 	'Example image' => [ 'en' => 'Example image', 'ja' => 'サンプル画像', 'de' => 'Beispielbild' ],
 	'示例图片' => [ 'en' => 'Example image', 'ja' => 'サンプル画像', 'de' => 'Beispielbild' ],
 	'图片独立替代文字' => [ 'en' => 'Independent image alt', 'ja' => '画像の代替テキスト', 'de' => 'Alternativtext des Bilds' ],
+	'图片标题' => [ 'en' => 'Image title', 'ja' => '画像のタイトル', 'de' => 'Bildtitel' ],
+	'输入法配置' => [ 'en' => 'Input method configuration', 'ja' => '入力メソッドの設定', 'de' => 'Eingabemethoden-Konfiguration' ],
+	'操作系统' => [ 'en' => 'Operating systems', 'ja' => 'オペレーティングシステム', 'de' => 'Betriebssysteme' ],
+	'系统平台' => [ 'en' => 'System platform', 'ja' => 'システムプラットフォーム', 'de' => 'Systemplattform' ],
 	'图片说明' => [ 'en' => 'Image caption', 'ja' => '画像のキャプション', 'de' => 'Bildunterschrift' ],
 	'图片详细描述' => [ 'en' => 'Image description', 'ja' => '画像の詳細説明', 'de' => 'Bildbeschreibung' ],
 	'技术分类' => [ 'en' => 'Technology category', 'ja' => '技術カテゴリ', 'de' => 'Technik-Kategorie' ],
@@ -127,9 +132,11 @@ function term( string $name, string $taxonomy, int $parent = 0 ): int {
 	return (int) $term['term_id'];
 }
 $prefix = 'P1-' . bin2hex( random_bytes( 3 ) );
-$cat = term( "$prefix 技术分类", 'category' );
+$top = term( "$prefix 操作系统", 'category' );
+$middle = term( "$prefix 系统平台", 'category', $top );
+$cat = term( "$prefix 技术分类", 'category', $middle );
 $leaf = term( "$prefix 缓存子分类", 'category', $cat );
-$tag = term( "$prefix 技术标签", 'post_tag' );
+$tag = term( "$prefix 输入法配置", 'post_tag' );
 $series = term( "$prefix 技术系列", 'series' );
 $series_group = term( "$prefix 技术系列分组", 'series_group' );
 good( wp_set_object_terms( orgseries_group_id( $series ), [ $series_group ], 'series_group' ), 'assign actual PublishPress series category' );
@@ -141,10 +148,11 @@ function source_post( string $suffix, bool $media = false ): int {
 	$id = good( wp_insert_post( wp_slash( [ 'post_title' => "$prefix $suffix 技术文章标题", 'post_excerpt' => '文章摘要说明', 'post_content' => $body, 'post_status' => 'draft', 'post_type' => 'post', 'post_author' => 1 ] ), true ), 'source post' );
 	pll_set_post_language( $id, 'zh' );
 	foreach ( [ 'category' => $leaf, 'post_tag' => $tag, 'series' => $series ] as $taxonomy => $term ) { good( wp_set_object_terms( $id, [ $term ], $taxonomy ), 'assign source taxonomy' ); }
+	update_post_meta( $id, '_yoast_wpseo_primary_category', $leaf );
 	update_post_meta( $id, '_yoast_wpseo_title', '搜索标题' );
 	update_post_meta( $id, '_yoast_wpseo_metadesc', '搜索摘要' );
 	if ( $media ) {
-		$attachment = good( wp_insert_attachment( [ 'post_title' => 'Fixture image', 'post_excerpt' => '图片说明', 'post_content' => '图片详细描述', 'post_mime_type' => 'image/png', 'post_status' => 'inherit' ], '', $id, true ), 'source attachment' );
+		$attachment = good( wp_insert_attachment( [ 'post_title' => '图片说明', 'post_excerpt' => '图片说明', 'post_content' => '图片详细描述', 'post_mime_type' => 'image/png', 'post_status' => 'inherit' ], '', $id, true ), 'source attachment' );
 		pll_set_post_language( $attachment, 'zh' );
 		update_attached_file( $attachment, "$prefix.png" );
 		update_post_meta( $attachment, '_wp_attachment_metadata', [ 'width' => 1, 'height' => 1, 'file' => "$prefix.png", 'sizes' => [] ] );
@@ -170,7 +178,11 @@ function article( $result, string $label ): int {
 check( get_bloginfo( 'version' ) === '7.2' && POLYLANG_VERSION === '3.9.3', 'real WordPress 7.2 / Polylang 3.9.3' );
 check( get_file_data( WP_PLUGIN_DIR . '/slytranslate/slytranslate.php', [ 'version' => 'Version' ] )['version'] === '1.11.4' && get_file_data( WP_PLUGIN_DIR . '/ultimate-ai-connector-compatible-endpoints/ultimate-ai-connector-compatible-endpoints.php', [ 'version' => 'Version' ] )['version'] === '2.2.1', 'actual SlyTranslate 1.11.4 and Connector 2.2.1' );
 check( has_action( SlyTranslate\TranslationQueue::WORKER_HOOK, [ SWQ_AI_Translation_Pipeline::class, 'process_queued_translation' ] ) === 10 && false === has_action( SlyTranslate\TranslationQueue::WORKER_HOOK, [ SlyTranslate\TranslationQueue::class, 'process_queued_translation' ] ), 'native scheduler uses only protected worker callback' );
+check( class_exists( 'WPSEO_Primary_Term' ) && get_file_data( WP_PLUGIN_DIR . '/wordpress-seo/wp-seo.php', [ 'version' => 'Version' ] )['version'] === '29.1', 'actual Yoast SEO 29.1 primary category API' );
 $zh = source_post( 'shared', true );
+foreach ( [ $top, $middle, $cat, $leaf ] as $category ) { check( ! pll_get_term( $category, 'en' ), 'fresh English category missing before translation' ); }
+$ja_top = good( SWQ_Multilingual_Relations::resolve_term( $top, 'ja', 'zh', "$prefix オペレーティングシステム" ), 'precreate Japanese root' );
+check( ! pll_get_term( $middle, 'ja' ) && ! pll_get_term( $cat, 'ja' ) && ! pll_get_term( $leaf, 'ja' ), 'partial Japanese hierarchy before translation' );
 // Seed a historical URL that ordinary editor saves would clean.
 $original = str_replace( 'utm_source=existing', 'utm_source=chatgpt.com', get_post_field( 'post_content', $zh, 'raw' ) );
 $wpdb->update( $wpdb->posts, [ 'post_content' => $original ], [ 'ID' => $zh ] );
@@ -199,20 +211,38 @@ foreach ( [ 'en' => $en, 'ja' => $ja, 'de' => $de ] as $lang => $id ) {
 	}
 	check( pll_get_term( $series_group, $lang ) && in_array( pll_get_term( $series_group, $lang ), wp_get_object_terms( orgseries_group_id( pll_get_term( $series, $lang ) ), 'series_group', [ 'fields' => 'ids' ] ), true ), "$lang PublishPress series category on actual grouping post" );
 	check( (int) get_term( pll_get_term( $leaf, $lang ) )->parent === (int) pll_get_term( $cat, $lang ), "$lang translated category parent" );
+	check( (int) get_term( pll_get_term( $cat, $lang ) )->parent === (int) pll_get_term( $middle, $lang ) && (int) get_term( pll_get_term( $middle, $lang ) )->parent === (int) pll_get_term( $top, $lang ) && 0 === (int) get_term( pll_get_term( $top, $lang ) )->parent, "$lang complete four-level target category hierarchy" );
+	check( [ (int) pll_get_term( $leaf, $lang ) ] === array_map( 'intval', wp_get_object_terms( $id, 'category', [ 'fields' => 'ids', 'lang' => '' ] ) ), "$lang only source-assigned leaf category on article" );
+	check( (int) pll_get_term( $leaf, $lang ) === ( new WPSEO_Primary_Term( 'category', $id ) )->get_primary_term(), "$lang mapped primary category validated by actual Yoast after assignment" );
+	$term_requests = array_filter( $requests, static fn( $r ) => $r['source'] === "$prefix 输入法配置" && $r['target'] === $lang );
+	check( 1 === count( $term_requests ) && str_contains( reset( $term_requests )['prompt'], 'A general technical concept must remain general' ) && str_contains( get_term( pll_get_term( $tag, $lang ) )->name, $translations['输入法配置'][$lang] ), "$lang shared semantic-scope rule on actual taxonomy wire prompt and formal name" );
 }
+check( $ja_top === pll_get_term( $top, 'ja' ), 'existing Japanese root reused' );
 $media = array_map( 'get_post_thumbnail_id', $group );
 foreach ( $media as $lang => $attachment ) { check( $attachment && group_is( $attachment, $media ), "$lang full four-language media relation" ); }
 check( get_post_meta( $media['ja'], '_wp_attachment_image_alt', true ) === $translations['示例图片']['ja'] && get_post_field( 'post_excerpt', $media['ja'] ) === $translations['图片说明']['ja'] && get_post_field( 'post_content', $media['ja'] ) === $translations['图片详细描述']['ja'], 'featured alt derived from body; independent caption/description translated' );
 check( ! array_filter( $requests, static fn( $r ) => $r['source'] === '图片独立替代文字' ), 'no redundant featured alt model call' );
+foreach ( [ 'en', 'ja', 'de' ] as $lang ) { check( get_post_field( 'post_title', $media[$lang], 'raw' ) === $translations['图片说明'][$lang] && 1 === count( array_filter( $requests, static fn( $r ) => $r['source'] === '图片说明' && $r['target'] === $lang ) ), "$lang new featured title uses same translation as identical caption with one request" ); }
+wp_update_post( [ 'ID' => $media['ja'], 'post_title' => '手動設定のタイトル' ] );
 update_post_meta( $media['ja'], '_wp_attachment_image_alt', '手動設定の代替テキスト' );
 wp_update_post( [ 'ID' => $ja, 'post_status' => 'publish' ] );
+wp_update_post( [ 'ID' => $en, 'post_status' => 'publish' ] );
+// Keep a valid manual primary distinct from the source's primary.
+wp_set_object_terms( $zh, [ $leaf, $cat ], 'category' );
+wp_set_object_terms( $ja, [ pll_get_term( $leaf, 'ja' ), pll_get_term( $cat, 'ja' ) ], 'category' );
+// Seed deliberately distinct historical editorial choices without native global sync.
+SWQ_Multilingual_Relations::locked( static fn() => ( new WPSEO_Primary_Term( 'category', $ja ) )->set_primary_term( pll_get_term( $cat, 'ja' ) ) );
 $before = count( $requests );
 $overwritten = article( rest( 'translate-content', [ 'post_id' => $zh, 'target_language' => 'ja', 'overwrite' => true, 'post_status' => 'draft' ] ), 'Japanese overwrite' );
 check( $ja === $overwritten && 'publish' === get_post_status( $ja ) && group_is( $ja, $group ), 'overwrite preserves ID, publish status and group' );
 check( '手動設定の代替テキスト' === get_post_meta( $media['ja'], '_wp_attachment_image_alt', true ) && 5 === count( $requests ) - $before, 'overwrite retains manual alt and does not retranslate terms/media' );
-wp_update_post( [ 'ID' => $en, 'post_status' => 'publish' ] );
+check( '手動設定のタイトル' === get_post_field( 'post_title', $media['ja'], 'raw' ), 'existing manual target media title preserved' );
+check( pll_get_term( $cat, 'ja' ) === ( new WPSEO_Primary_Term( 'category', $ja ) )->get_primary_term(), 'valid manual Yoast primary survives overwrite and configured native clear option' );
+SWQ_Multilingual_Relations::locked( static fn() => delete_post_meta( $en, '_yoast_wpseo_primary_category' ) );
 $english_overwrite = article( rest( 'translate-content', [ 'post_id' => $zh, 'target_language' => 'en', 'overwrite' => true ] ), 'English overwrite regression' );
 check( $en === $english_overwrite && 'publish' === get_post_status( $en ) && group_is( $en, $group ), 'existing published English translation preserves ID, status and all four language relations' );
+check( (int) pll_get_term( $leaf, 'en' ) === ( new WPSEO_Primary_Term( 'category', $en ) )->get_primary_term(), 'missing English primary repaired on overwrite' );
+check( $leaf === ( new WPSEO_Primary_Term( 'category', $zh ) )->get_primary_term() && (int) pll_get_term( $cat, 'ja' ) === ( new WPSEO_Primary_Term( 'category', $ja ) )->get_primary_term() && (int) pll_get_term( $leaf, 'de' ) === ( new WPSEO_Primary_Term( 'category', $de ) )->get_primary_term(), 'mapping and overwrites never propagate primary changes to other language members even with Polylang taxonomy sync enabled' );
 check( $original === get_post_field( 'post_content', $zh, 'raw' ), 'Chinese source unchanged' );
 check( count( $save_observed ) >= 4 && class_exists( 'SWQ_Blog_Link_Sanitizer' ), 'actual sanitizer preserves validated legacy URLs on REST and Abilities saves before exact persistence' );
 check( ! apply_filters( 'swq_blog_link_sanitizer_preserve_translation', false, [ 'post_content' => wp_slash( $original ) ] ), 'sanitizer scope removed after apply' );
@@ -300,11 +330,47 @@ wp_set_current_user( 0 ); do_action( $cron_hook, ...$cron_args ); wp_set_current
 check( 'completed' === SlyTranslate\TranslationQueue::get_job_status( $cron_job['job_id'] )['status'] && pll_get_post( $cron_post, 'ja' ), 'actual WP-Cron scheduled worker uses protected full article path' );
 
 // Independent media translation uses the same field transport exactly once per text value.
-$independent = good( wp_insert_attachment( [ 'post_title' => 'Independent fixture', 'post_excerpt' => '图片说明', 'post_content' => '图片详细描述', 'post_mime_type' => 'image/png', 'post_status' => 'inherit' ], '', $zh, true ), 'independent attachment' );
+$independent = good( wp_insert_attachment( [ 'post_title' => '图片标题', 'post_excerpt' => '图片说明', 'post_content' => '图片详细描述', 'post_mime_type' => 'image/png', 'post_status' => 'inherit' ], '', $zh, true ), 'independent attachment' );
 pll_set_post_language( $independent, 'zh' ); update_post_meta( $independent, '_wp_attachment_image_alt', '图片独立替代文字' );
 $before = count( $requests );
 $translated_media = good( PLL()->model->post->create_media_translation( $independent, 'ja' ), 'manual media duplication' );
-check( 3 === count( $requests ) - $before && '画像の代替テキスト' === get_post_meta( $translated_media, '_wp_attachment_image_alt', true ), 'independent media alt, caption, description each translated exactly once' );
+check( 4 === count( $requests ) - $before && '画像の代替テキスト' === get_post_meta( $translated_media, '_wp_attachment_image_alt', true ) && '画像のタイトル' === get_post_field( 'post_title', $translated_media, 'raw' ), 'independent media distinct title, alt, caption, description each translated exactly once' );
+$identical = good( wp_insert_attachment( [ 'post_title' => '图片说明', 'post_excerpt' => '图片说明', 'post_content' => '图片说明', 'post_mime_type' => 'image/png', 'post_status' => 'inherit' ], '', $zh, true ), 'identical media fields' );
+pll_set_post_language( $identical, 'zh' ); update_post_meta( $identical, '_wp_attachment_image_alt', '图片说明' );
+$before = count( $requests );
+$identical_ja = good( PLL()->model->post->create_media_translation( $identical, 'ja' ), 'identical media duplication' );
+check( 1 === count( $requests ) - $before && '画像のキャプション' === get_post_field( 'post_title', $identical_ja, 'raw' ) && '画像のキャプション' === get_post_field( 'post_excerpt', $identical_ja, 'raw' ) && '画像のキャプション' === get_post_field( 'post_content', $identical_ja, 'raw' ) && '画像のキャプション' === get_post_meta( $identical_ja, '_wp_attachment_image_alt', true ), 'four identical compatible attachment fields reuse one official translation' );
+// A manual title supplied by an earlier callback may have a different purpose.
+$manual_title_source = good( wp_insert_attachment( [ 'post_title' => '图片说明', 'post_excerpt' => '图片说明', 'post_mime_type' => 'image/png', 'post_status' => 'inherit' ], '', $zh, true ), 'manual title source' );
+pll_set_post_language( $manual_title_source, 'zh' );
+$manual_title_callback = static function ( $source, $target ) use ( $manual_title_source ) {
+	if ( $manual_title_source === (int) $source ) { wp_update_post( [ 'ID' => $target, 'post_title' => '編集者が設定したタイトル' ] ); }
+};
+add_action( 'pll_translate_media', $manual_title_callback, 15, 2 );
+$before = count( $requests );
+$manual_title_target = good( PLL()->model->post->create_media_translation( $manual_title_source, 'ja' ), 'media with prefilled manual title' );
+remove_action( 'pll_translate_media', $manual_title_callback, 15 );
+check( 1 === count( $requests ) - $before && '編集者が設定したタイトル' === get_post_field( 'post_title', $manual_title_target, 'raw' ) && '画像のキャプション' === get_post_field( 'post_excerpt', $manual_title_target, 'raw' ), 'earlier manual title preserved and not presumed a formal caption translation' );
+$inline = source_post( 'inline-alt-reuse', true );
+$inline_attachment = get_post_thumbnail_id( $inline );
+wp_update_post( wp_slash( [ 'ID' => $inline_attachment, 'post_title' => '示例图片', 'post_excerpt' => '示例图片', 'post_content' => '示例图片' ] ) );
+$before = count( $requests );
+$inline_target = good( rest( 'translate-content', [ 'post_id' => $inline, 'target_language' => 'ja' ] ), 'inline alt with identical media source' );
+check( 'サンプル画像' === get_post_field( 'post_title', $inline_target['featured_image_sync']['target_attachment_id'], 'raw' ) && ! array_filter( array_slice( $requests, $before ), static fn( $r ) => $r['source'] === '示例图片' ), 'validated inline-body alt reused for identical attachment title/caption/description without extra request' );
+$no_primary = source_post( 'missing-primary' );
+delete_post_meta( $no_primary, '_yoast_wpseo_primary_category' );
+$no_primary_ja = article( rest( 'translate-content', [ 'post_id' => $no_primary, 'target_language' => 'ja' ] ), 'missing source primary' );
+check( ! ( new WPSEO_Primary_Term( 'category', $no_primary_ja ) )->get_primary_term() && ! metadata_exists( 'post', $no_primary_ja, '_yoast_wpseo_primary_category' ), 'missing source primary does not invent target category' );
+$invalid_primary = source_post( 'invalid-primary' );
+update_post_meta( $invalid_primary, '_yoast_wpseo_primary_category', $top );
+$invalid_primary_ja = article( rest( 'translate-content', [ 'post_id' => $invalid_primary, 'target_language' => 'ja' ] ), 'unassigned source primary' );
+check( ! ( new WPSEO_Primary_Term( 'category', $invalid_primary_ja ) )->get_primary_term(), 'unassigned source primary ignored' );
+SWQ_Multilingual_Relations::locked( static function () use ( $no_primary, $no_primary_ja, $leaf ) {
+	update_post_meta( $no_primary, '_yoast_wpseo_primary_category', $leaf );
+	update_post_meta( $no_primary_ja, '_yoast_wpseo_primary_category', $leaf );
+} );
+article( rest( 'translate-content', [ 'post_id' => $no_primary, 'target_language' => 'ja', 'overwrite' => true ] ), 'invalid target primary' );
+check( pll_get_term( $leaf, 'ja' ) === ( new WPSEO_Primary_Term( 'category', $no_primary_ja ) )->get_primary_term(), 'invalid copied source-language primary corrected during overwrite' );
 // Existing explicit empty alt may be intentional decorative-image metadata.
 update_post_meta( $media['ja'], '_wp_attachment_image_alt', '' );
 article( rest( 'translate-content', [ 'post_id' => $zh, 'target_language' => 'ja', 'overwrite' => true ] ), 'Japanese overwrite with empty manual alt' );
@@ -330,7 +396,8 @@ update_post_meta( $meta_source, 'slim_seo', [ 'title' => '搜索标题', 'descri
 $meta_target = article( rest( 'translate-content', [ 'post_id' => $meta_source, 'target_language' => 'ja' ] ), 'extended meta article' );
 check( get_post_meta( $meta_target, 'swq_fixture_long_meta', true ) === str_repeat( 'キャッシュ設定の説明。', 60 ), 'long configured text meta no longer silently omitted by native client preparation' );
 check( get_post_meta( $meta_target, 'slim_seo', true ) === [ 'title' => '検索タイトル', 'description' => '検索用の概要', 'canonical' => 'https://example.test/?tag=affiliate' ], 'native structured SEO rules translate only specified keys and preserve URL and array structure' );
-check( metadata_exists( 'post', $meta_target, '_yoast_wpseo_linkdex' ) && '' === get_post_meta( $meta_target, '_yoast_wpseo_linkdex', true ), 'native SEO score clear policy retained' );
+// Yoast 29.1 sanitizes the empty score to its registered zero/default value.
+check( in_array( get_post_meta( $meta_target, '_yoast_wpseo_linkdex', true ), [ '', '0' ], true ) && '99' === get_post_meta( $meta_source, '_yoast_wpseo_linkdex', true ), 'native SEO score clear policy retained' );
 $client_bulk = good( wp_get_ability( 'ai-translate/prepare-client-translation-bulk' )->execute( [ 'post_ids' => [ $meta_source ], 'target_language' => 'de' ] ), 'client bulk prepare' );
 $client_package = $client_bulk['packages'][0];
 check( in_array( 'meta:swq_fixture_long_meta', array_column( $client_package['units'], 'id' ), true ) && ! in_array( 'meta:slim_seo', array_column( $client_package['units'], 'id' ), true ), 'client bulk prepare includes long fields and excludes serialized metadata' );

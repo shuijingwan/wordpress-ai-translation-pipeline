@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.3
+ * Version: 2026.12.20.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -1012,6 +1012,63 @@ final class SWQ_Multilingual_Relations {
 		}
 	}
 
+	/** During a managed save, Yoast's primary choice is local to each article.
+	 * Polylang's normal taxonomy synchronization remains available to editors.
+	 */
+	public static function exclude_managed_primary_sync( array $keys ): array {
+		return self::$locked ? self::exclude_primary_category_meta( $keys ) : $keys;
+	}
+
+	/** Keep language-specific taxonomy IDs out of text translation and native clearing. */
+	public static function exclude_primary_category_meta( array $keys ): array {
+		return function_exists( 'pll_is_translated_taxonomy' ) && pll_is_translated_taxonomy( 'category' )
+			? array_values( array_diff( $keys, [ '_yoast_wpseo_primary_category' ] ) ) : $keys;
+	}
+
+	/** Primary category is a language-specific relationship, not translatable text. */
+	public static function sync_yoast_primary_category( int $source_id, int $target_id, string $to, int $previous_primary = 0 ) {
+		if ( ! class_exists( 'WPSEO_Primary_Term' ) || ! pll_is_translated_taxonomy( 'category' ) ) {
+			return true;
+		}
+		return self::locked( static function () use ( $source_id, $target_id, $to, $previous_primary ) {
+			$posts = self::group( 'post', $source_id );
+			if ( is_wp_error( $posts ) || ( $posts[$to] ?? 0 ) !== $target_id || $source_id === $target_id ) {
+				return is_wp_error( $posts ) ? $posts : new WP_Error( 'swq_ml_primary_post_mismatch', 'The target post is not the linked translation.' );
+			}
+			$target_primary = new WPSEO_Primary_Term( 'category', $target_id );
+			$assigned = wp_get_object_terms( $target_id, 'category', [ 'fields' => 'ids', 'lang' => '', 'cache_results' => false ] );
+			if ( is_wp_error( $assigned ) ) {
+				return $assigned;
+			}
+			$is_valid = static fn( int $id ) => in_array( $id, $assigned, true ) && self::language( 'term', $id ) === $to;
+			// A valid manual choice remains authoritative during overwrite, even if
+			// another save hook has changed the field while updating the post.
+			$current = (int) $target_primary->get_primary_term();
+			if ( $is_valid( $previous_primary ) ) {
+				$desired = $previous_primary;
+			} elseif ( $is_valid( $current ) ) {
+				return true;
+			} else {
+				$source_primary = ( new WPSEO_Primary_Term( 'category', $source_id ) )->get_primary_term();
+				if ( ! $source_primary ) {
+					return true; // No valid source primary; do not invent a category preference.
+				}
+				$terms = self::group( 'term', $source_primary );
+				if ( is_wp_error( $terms ) ) {
+					return $terms;
+				}
+				$desired = $terms[$to] ?? 0;
+				if ( ! $is_valid( $desired ) ) {
+					return new WP_Error( 'swq_ml_primary_category_missing', 'The mapped primary category is not assigned to the translated post.', [ 'translated_post_id' => $target_id ] );
+				}
+			}
+			if ( $current !== $desired ) {
+				$target_primary->set_primary_term( $desired );
+			}
+			return $desired === $target_primary->get_primary_term() ? true : new WP_Error( 'swq_ml_primary_category_verify_failed', 'The saved primary category could not be verified.', [ 'translated_post_id' => $target_id ] );
+		} );
+	}
+
 	/** Compatible response shape for SlyTranslate's existing translate-terms ability. */
 	public static function bulk( $input ) {
 		$input = is_array( $input ) ? $input : [];
@@ -1061,7 +1118,12 @@ final class SWQ_Multilingual_Relations {
 	}
 }
 
+add_filter( 'pll_copy_post_metas', [ SWQ_Multilingual_Relations::class, 'exclude_managed_primary_sync' ], PHP_INT_MAX );
 add_filter( 'pre_insert_term', [ SWQ_Multilingual_Relations::class, 'prevent_untranslated_copy' ], PHP_INT_MAX, 2 );
+
+// Exclude numeric category IDs from translation and clearing, including explicit DB options.
+add_filter( 'slytranslate_meta_keys_translate', [ SWQ_Multilingual_Relations::class, 'exclude_primary_category_meta' ], PHP_INT_MAX );
+add_filter( 'slytranslate_meta_keys_clear', [ SWQ_Multilingual_Relations::class, 'exclude_primary_category_meta' ], PHP_INT_MAX );
 
 /** Keep the native adapter's post creation, meta, Gutenberg and media lifecycle. */
 add_filter( 'slytranslate_adapter_candidates', static function ( $candidates ) {
@@ -1156,7 +1218,12 @@ add_filter( 'slytranslate_adapter_candidates', static function ( $candidates ) {
 							$expected[$taxonomy][] = $terms[$target_lang];
 						}
 					}
+					$previous_primary = class_exists( 'WPSEO_Primary_Term' ) && isset( $group[$target_lang] )
+						? (int) ( new WPSEO_Primary_Term( 'category', $group[$target_lang] ) )->get_primary_term() : 0;
 					$data['meta'] = apply_filters( 'swq_ml_validated_translation_meta', (array) ( $data['meta'] ?? [] ), $source_post_id, $target_lang );
+					if ( pll_is_translated_taxonomy( 'category' ) ) {
+						unset( $data['meta']['_yoast_wpseo_primary_category'] );
+					}
 					$result = parent::create_translation( $source_post_id, $target_lang, $data );
 					if ( is_wp_error( $result ) ) {
 						return $result;
@@ -1167,6 +1234,10 @@ add_filter( 'slytranslate_adapter_candidates', static function ( $candidates ) {
 						if ( is_wp_error( $actual ) || array_diff( $ids, $actual ) || array_diff( $actual, $ids ) ) {
 							return new WP_Error( 'swq_ml_post_terms_verify_failed', 'The translated post taxonomy associations are incomplete.', [ 'translated_post_id' => $result, 'taxonomy' => $taxonomy ] );
 						}
+					}
+					$primary = SWQ_Multilingual_Relations::sync_yoast_primary_category( $source_post_id, $result, $target_lang, $previous_primary );
+					if ( is_wp_error( $primary ) ) {
+						return $primary;
 					}
 					return $result;
 				} );

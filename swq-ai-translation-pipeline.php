@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.4
+ * Version: 2026.12.20.5
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -26,7 +26,7 @@ final class SWQ_AI_Translation_Pipeline {
 	private const FULL_ARTICLE_TIMEOUT = 600;
 	private const FULL_ARTICLE_RUNAWAY_OUTPUT_RATIO = 6.0;
 	private const TRACE_FILE = '/tmp/swq-glm53-execution-trace.jsonl';
-	private const PROMPT_POLICY_VERSION = '2026-12-20-v15';
+	private const PROMPT_POLICY_VERSION = '2026-12-20-v16';
 	private const TRANSLATION_TAIL_GUARD = 'SWQTRANSLATIONTAILGUARDEND';
 	private const PROTECTED_TOKEN_REGEX = '/SWQ(?:BLOCK|INLINE|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)\d{6}END/';
 	private const PROTECTED_TOKEN_LIKE_REGEX = '/SWQ(?:BLOCK|INLINE|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)\d+END/';
@@ -43,6 +43,7 @@ final class SWQ_AI_Translation_Pipeline {
 	private static string $selected_model = self::MODEL_MARKER;
 	private static bool $featured_media_creation = false;
 	private static array $featured_media_errors = [];
+	private static array $featured_media_text = [];
 	private static string $queue_option = '';
 	private static array $translation_context = [];
 	private static bool $native_meta_translation = false;
@@ -697,40 +698,56 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! $source || ! $target || 'attachment' !== $source->post_type || 'attachment' !== $target->post_type || $source_id === $target_id || ! $from || $from === $to || $to !== pll_get_post_language( $target_id ) ) {
 			return;
 		}
-		$fields = [ 'post_excerpt' => 'media_caption', 'post_content' => 'media_description' ];
+		$fields = [ 'post_title' => 'media_title', 'post_excerpt' => 'media_caption', 'post_content' => 'media_description' ];
+		$source_values = array_intersect_key( (array) $source, $fields );
+		$target_values = array_intersect_key( (array) $target, $fields );
+		$key = '_wp_attachment_image_alt';
+		$source_values[$key] = (string) get_post_meta( $source_id, $key, true );
+		$target_values[$key] = (string) get_post_meta( $target_id, $key, true );
+		$translations = self::$featured_media_creation ? self::$featured_media_text : [];
+		// Share verified inline alt or successful translations of identical plain text.
+		// Rich descriptions retain their own formatting; edited fields stay independent.
+		if ( ! self::$featured_media_creation ) {
+			$fields[$key] = 'media_alt';
+		}
 		$update = [ 'ID' => $target_id ];
 		foreach ( $fields as $field => $label ) {
-			$value = (string) $source->$field;
-			// A different target value has already been provided by another editor or integration.
-			if ( '' === trim( $value ) || $value !== (string) $target->$field ) {
+			$value = (string) $source_values[$field];
+			// Only translate newly copied source values; preserve editor/integration values.
+			if ( '' === trim( $value ) || $value !== (string) $target_values[$field] ) {
 				continue;
 			}
-			$result = self::translate_auxiliary( $value, $to, $from, $label );
-			if ( ! is_wp_error( $result ) ) {
-				$update[$field] = $result;
-			} else {
+			$shareable = self::shareable_media_text( $value );
+			$result = $shareable && isset( $translations[$value] ) ? $translations[$value] : self::translate_auxiliary( $value, $to, $from, $label );
+			if ( is_wp_error( $result ) ) {
+				if ( $shareable ) {
+					$translations[$value] = $result; // Report each affected field without repeating a failed request.
+				}
 				self::record_media_error( $target_id, $label, $result );
+				continue;
+			}
+			if ( $shareable && self::shareable_media_text( $result ) ) {
+				$translations[$value] = $result;
+			}
+			if ( $key === $field ) {
+				update_post_meta( $target_id, $key, wp_slash( $result ) );
+			} else {
+				$update[$field] = $result;
 			}
 		}
 		if ( count( $update ) > 1 ) {
 			$saved = wp_update_post( wp_slash( $update ), true );
 			if ( is_wp_error( $saved ) ) {
-				self::record_media_error( $target_id, 'caption_or_description_save', $saved );
+				self::record_media_error( $target_id, 'media_text_save', $saved );
 			}
 		}
 		if ( self::$featured_media_creation ) {
-			return; // The translated body or title supplies the featured alt.
+			self::$featured_media_text = $translations;
 		}
-		$key = '_wp_attachment_image_alt';
-		$alt = (string) get_post_meta( $source_id, $key, true );
-		if ( '' !== trim( $alt ) && $alt === (string) get_post_meta( $target_id, $key, true ) ) {
-			$result = self::translate_auxiliary( $alt, $to, $from, 'media_alt' );
-			if ( ! is_wp_error( $result ) ) {
-				update_post_meta( $target_id, $key, wp_slash( $result ) );
-			} else {
-				self::record_media_error( $target_id, 'media_alt', $result );
-			}
-		}
+	}
+
+	private static function shareable_media_text( string $text ): bool {
+		return '' !== trim( $text ) && $text === strip_tags( $text ) && ! preg_match( '/[\r\n]/', $text );
 	}
 
 	private static function record_media_error( int $id, string $field, WP_Error $error ): void {
@@ -1468,15 +1485,6 @@ final class SWQ_AI_Translation_Pipeline {
 			return $result;
 		}
 
-		$attachment_result = self::create_polylang_media_translation(
-			$source_thumbnail_id,
-			$target_language
-		);
-		if ( is_wp_error( $attachment_result ) ) {
-			return $attachment_result;
-		}
-
-		$translated_attachment_id = (int) $attachment_result['attachment_id'];
 		$source_url                = (string) wp_get_attachment_url( $source_thumbnail_id );
 		$attached_file             = (string) get_post_meta( $source_thumbnail_id, '_wp_attached_file', true );
 		$attachment_metadata       = wp_get_attachment_metadata( $source_thumbnail_id, true );
@@ -1500,11 +1508,28 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 		}
 
+		$known_media_text = [];
+		// Reuse the already validated inline alt only for its exact original text.
+		if ( 'content' === $alt_source && self::shareable_media_text( $alt ) ) {
+			$original_alt = self::find_translated_image_alt_in_content(
+				(string) get_post_field( 'post_content', $source_post_id, 'raw' ),
+				$source_thumbnail_id, $source_url, $attached_file, $attachment_metadata
+			);
+			if ( self::shareable_media_text( $original_alt ) ) {
+				$known_media_text[$original_alt] = $alt;
+			}
+		}
+		$attachment_result = self::create_polylang_media_translation( $source_thumbnail_id, $target_language, $known_media_text );
+		if ( is_wp_error( $attachment_result ) ) {
+			return $attachment_result;
+		}
+		$translated_attachment_id = (int) $attachment_result['attachment_id'];
+
 		if ( '' === $alt_source && class_exists( 'SlyTranslate\\TranslationRuntime' ) && ( ! empty( $attachment_result['created'] ) || ! metadata_exists( 'post', $translated_attachment_id, '_wp_attachment_image_alt' ) ) ) {
 			$source_alt = (string) get_post_meta( $source_thumbnail_id, '_wp_attachment_image_alt', true );
 			$from = (string) pll_get_post_language( $source_thumbnail_id );
 			if ( '' !== trim( $source_alt ) && '' !== $from ) {
-				$translated_alt = self::translate_auxiliary( $source_alt, $target_language, $from, 'media_alt' );
+				$translated_alt = $attachment_result['translated_media_text'][$source_alt] ?? self::translate_auxiliary( $source_alt, $target_language, $from, 'media_alt' );
 				if ( ! is_wp_error( $translated_alt ) ) {
 					$alt = $translated_alt;
 					$alt_source = 'attachment';
@@ -1610,18 +1635,19 @@ final class SWQ_AI_Translation_Pipeline {
 	 */
 	private static function create_polylang_media_translation(
 		int $source_attachment_id,
-		string $target_language
+		string $target_language,
+		array $known_media_text = []
 	) {
 		if ( ! class_exists( 'SWQ_Multilingual_Relations' ) ) {
-			return self::create_polylang_media_translation_native( $source_attachment_id, $target_language );
+			return self::create_polylang_media_translation_native( $source_attachment_id, $target_language, $known_media_text );
 		}
 		// Attachments use the same Polylang post-translation groups as articles.
-		return SWQ_Multilingual_Relations::locked( static function () use ( $source_attachment_id, $target_language ) {
+		return SWQ_Multilingual_Relations::locked( static function () use ( $source_attachment_id, $target_language, $known_media_text ) {
 			$before = SWQ_Multilingual_Relations::group( 'post', $source_attachment_id );
 			if ( is_wp_error( $before ) ) {
 				return $before;
 			}
-			$result = self::create_polylang_media_translation_native( $source_attachment_id, $target_language );
+			$result = self::create_polylang_media_translation_native( $source_attachment_id, $target_language, $known_media_text );
 			if ( is_wp_error( $result ) ) {
 				return $result;
 			}
@@ -1642,7 +1668,8 @@ final class SWQ_AI_Translation_Pipeline {
 
 	private static function create_polylang_media_translation_native(
 		int $source_attachment_id,
-		string $target_language
+		string $target_language,
+		array $known_media_text = []
 	) {
 		if ( ! function_exists( 'pll_get_post' ) || ! function_exists( 'PLL' ) ) {
 			return new WP_Error(
@@ -1702,6 +1729,7 @@ final class SWQ_AI_Translation_Pipeline {
 
 		try {
 			self::$featured_media_errors = [];
+			self::$featured_media_text = $known_media_text;
 			self::$featured_media_creation = true;
 			$created_id = absint(
 				$polylang->model->post->create_media_translation(
@@ -1753,6 +1781,8 @@ final class SWQ_AI_Translation_Pipeline {
 			);
 		} finally {
 			self::$featured_media_creation = false;
+			$translated_media_text = self::$featured_media_text;
+			self::$featured_media_text = [];
 		}
 		if ( $created_id < 1 ) {
 			return new WP_Error(
@@ -1776,6 +1806,9 @@ final class SWQ_AI_Translation_Pipeline {
 			$target_language,
 			true
 		);
+		if ( ! is_wp_error( $result ) ) {
+			$result['translated_media_text'] = $translated_media_text;
+		}
 		if ( ! is_wp_error( $result ) && self::$featured_media_errors ) {
 			$result['warning_code'] = 'swq_media_text_translation_warning';
 			$result['warning_message'] = 'Media text requires review: ' . implode( ', ', self::$featured_media_errors );
@@ -4869,7 +4902,7 @@ REGEX;
 		}
 
 		$prompt_parts[] = sprintf(
-			'The input is a single WordPress %s value. Apply the requested target language and the shared integrity rules even if optional style instructions conflict. Translate only the source text and return only the translated value. Preserve URLs, domains, placeholders, variables, shortcodes, brand names, product names, plugin names, service names, commands, parameters, configuration keys, paths, filenames and identifiers exactly. Do not add explanations, labels, quotation marks, Markdown fences or content absent from the source.',
+			'The input is a single WordPress %s value. The target language determines only the language of expression. Preserve the scope of each source concept; do not introduce a language, locale, geographic, cultural, product or audience qualifier unless supported by the source. A general technical concept must remain general. Apply the requested target language and the shared integrity rules even if optional style instructions conflict. Translate only the source text and return only the translated value. Preserve URLs, domains, placeholders, variables, shortcodes, brand names, product names, plugin names, service names, commands, parameters, configuration keys, paths, filenames and identifiers exactly. Do not add explanations, labels, quotation marks, Markdown fences or content absent from the source.',
 			$field_label
 		);
 
@@ -4963,7 +4996,7 @@ PROMPT;
 			return $common . "\n" . match ( $field ) {
 				'title' => 'Write a concise Japanese technical blog title (自然な日本語の技術記事タイトル). Prefer one central problem, action or result; use natural particles, avoid excessive noun stacking, and retain essential technical distinctions. Do not apply English character counts or capitalization.',
 				'excerpt' => 'Write a concise Japanese summary in clear sentences, normally two or three when supported by the source. Describe the context, cause and result in the source; use consistent polite or plain style, and do not invent claims or list every implementation detail.',
-				default => 'For category, tag, series and series group names, use a concise established Japanese term or the exact proper name. For media alt text and captions, describe the image concisely. For SEO fields, preserve meaning and use natural Japanese phrasing.',
+				default => 'For category, tag, series and series group names, use a concise established Japanese term or the exact proper name. For media titles, alt text and captions, use natural concise expressions that preserve the source meaning. For SEO fields, preserve meaning and use natural Japanese phrasing.',
 			};
 		}
 
