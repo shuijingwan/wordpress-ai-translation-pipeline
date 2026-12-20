@@ -1,0 +1,7 @@
+<?php
+/** Read-only native URL projection from the persisted P6 publish receipts. */
+if(!defined('WP_CLI')||!WP_CLI)throw new RuntimeException('WP-CLI only');
+add_filter('pre_http_request',static fn()=>new WP_Error('history_cdn_manifest_no_http'),PHP_INT_MAX);
+$target=sanitize_key($args[0]??'');$offset=max(0,(int)($args[1]??0));$key='swq_ml_history_run_'.$target;wp_cache_delete($key,'options');wp_cache_delete('notoptions','options');$run=get_option($key,[]);if(!$run)throw new RuntimeException('Missing persisted history scope');
+$records=[];foreach(array_slice(array_values($run['published']),$offset,15)as $receipt){$group=SWQ_Multilingual_Relations::group('post',(int)$receipt['source_id']);if(is_wp_error($group)||($group[$target]??0)!==(int)$receipt['target_id'])throw new RuntimeException('Published relation changed; inspect before purging');$urls=[];foreach($group as $lang=>$id){if(get_post_status($id)!=='publish')continue;$url=get_permalink($id);if(!is_string($url)||wp_parse_url($url,PHP_URL_HOST)!==wp_parse_url(pll_home_url($lang),PHP_URL_HOST))throw new RuntimeException('Invalid public member URL');$urls[]=$url;}$records[]=['source_id'=>(int)$receipt['source_id'],'target_id'=>(int)$receipt['target_id'],'urls'=>array_values(array_unique($urls))];}
+echo wp_json_encode(['plan'=>$run['plan'],'status'=>$run['status'],'offset'=>$offset,'published'=>count($run['published']),'records'=>$records],JSON_UNESCAPED_SLASHES),"\n";

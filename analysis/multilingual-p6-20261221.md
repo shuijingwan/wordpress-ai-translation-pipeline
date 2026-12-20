@@ -17,3 +17,7 @@ P6-B 复用 P5 的日期/ID 顺序预览与正式 SlyTranslate 队列。`history
 首次完整范围和单篇原生 job 持久化成功，但启动 CLI Cron 后，权威数据库中的协调事件和 worker 事件均丢失，且尚无任何真实 API 请求回执。先安全暂停当前 job，未取消或创建重复 job。真实 WordPress 集成复现 Host 局部陈旧 `alloptions` 缓存导致另一个 Host 已持久化的 `cron` 事件不可见，并被后续原生调度更新覆盖。缓存兼容仓库通过正式 `pre_option_cron` 扩展仅在外部 Cron 或持久对象缓存环境读取权威 WordPress 原生 cron 选项，全部写入仍走原生 WP-Cron API。避免为了每个调度事件全量清理选项缓存。隔离实际 `wp_schedule_single_event` / `wp_unschedule_event` 验证陈旧缓存、真实数据库事件、同站其他事件保留，测试 `tmp/p0-php tests/p6-cron-cache-integration.php tmp/p3-closeout-p0` 通过。
 
 恢复前生产实际 38 项无生成请求运行验收通过。历史协调器直接从原已冻结范围取下一篇，核验当前源文章、目标关系和任务指针，再复用原生入队机制，消除逐篇两次重复全站预览。完整 P1/P6 真实 WordPress 隔离回归再次通过。原生恢复后权威 Cron 数据恰好一个协调事件、一个原 worker、原有 25 个其他事件。完整生产状态留在私有交付报告。
+
+## P6 首批实测外部缓存收敛
+
+首篇真实生产发布后 Origin 三语 hreflang 完整，实际现有中英文 CDN 缓存仍输出发布前双语关系。现有 W3TC 正常按正式接口完成源站精准失效；外部缓存通过既有已授权 EdgeOne/Cloudflare 正式精确 URL 客户端完成。生产直连 Cloudflare 区域身份与权限验证通过。`tools/history-cdn-manifest.php` 仅从当前正式历史发布日志投影实际仍为公开的完整语言组 URL；`tools/history-cdn-purge.py` 复用已验证的既有 provider client 模块、具体 URL、有限批次和持久化回执，不保存认证头或输出认证信息。具体 CDN 维护使用当前生产已确认的域名/provider 归属。`tools/history-cron-wrapper.sh` 在原有五分钟 flock CLI Cron 中顺序执行原生 WordPress Cron 与本轮待清理公开文章 URL，不另建服务或定时任务；完整发布与缓存记录成功后写入完成标识。实际前两篇 6 个具体 URL 取得两家 provider 正式清理成功，Origin/CDN 三语言合计 12/12 实际 HTTP200、canonical 和 hreflang 全部正常。上述脚本生产身份、原 crontab 备份和运行记录位于服务器私有 P6 目录。
