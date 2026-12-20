@@ -198,7 +198,7 @@ foreach ( [ 'zh' => $bz, 'en' => $be, 'ja' => $bj, 'de' => $bd ] as $lang => $id
 }
 $plan = ok( SWQ_Multilingual_Relations::preview_merge( $az, $bz, 'ja', $collision ), 'preview full groups' );
 check( get_term( $bz ) instanceof WP_Term && same_set( tags_of( $articles['zh'] ), [ $bz, $extra['zh'] ] ) && $plan['keep']['zh'] === $az && $plan['keep']['de'] === $bd, 'preview no deletion, lower Chinese ID, adopt missing language' );
-check( count( $plan['redirects'] ) === 3 && same_set( array_map( static fn( $r ) => wp_parse_url( $r['from'], PHP_URL_HOST ), $plan['redirects'] ), [ 'zh.swq-p0.test', 'en.swq-p0.test', 'ja.swq-p0.test' ] ), 'real per-language hosts captured for losing tags' );
+check( ! isset( $plan['redirects'] ) && count( $plan['cache_urls'] ) === 3 && same_set( array_map( static fn( $url ) => wp_parse_url( $url, PHP_URL_HOST ), $plan['cache_urls'] ), [ 'zh.swq-p0.test', 'en.swq-p0.test', 'ja.swq-p0.test' ] ), 'old archive URLs retained for cache invalidation only' );
 // Interrupt just before second deletion; previous articles have already been migrated.
 $delete_count = 0;
 $interrupt = static function ( $id, $taxonomy ) use ( &$delete_count, $plan ) {
@@ -219,9 +219,10 @@ verify_group( 'term', [ 'zh' => $az, 'en' => $ae, 'ja' => $aj, 'de' => $bd ], 'w
 foreach ( [ 'zh' => $az, 'en' => $ae, 'ja' => $aj, 'de' => $bd ] as $lang => $keep ) {
 	check( same_set( tags_of( $articles[$lang] ), [ $keep, $extra[$lang] ] ), 'all article relationships including unrelated preserved ' . $lang );
 }
-foreach ( $plan['redirects'] as $redirect ) {
-	check( ! get_term( $redirect['old_id'] ) && SWQ_Multilingual_Relations::redirect_target( $redirect['from'] ) === $redirect['to'] && SWQ_Multilingual_Relations::redirect_target( str_replace( '.swq-p0.test', '.invalid.test', $redirect['from'] ) ) === '', 'deleted tag redirects by exact host and URL ' . $redirect['old_id'] );
+foreach ( $plan['remove'] as $old => $new ) {
+	check( ! get_term( $old ) && SWQ_Multilingual_Relations::canonical_term( $old ) === $new, 'deleted term ID resolves to retained tag ' . $old );
 }
+check( ! isset( $done['redirects'] ) && ! method_exists( SWQ_Multilingual_Relations::class, 'redirect_target' ), 'no new redirect mapping or runtime redirect lookup' );
 check( ok( SWQ_Multilingual_Relations::resume_merge( $plan['id'] ), 'repeat resume' ) === $done && SWQ_Multilingual_Relations::canonical_term( $bz ) === $az, 'idempotent completed merge and deleted-ID alias' );
 
 // Normal resolution merges an existing target from another group with the canonical source.

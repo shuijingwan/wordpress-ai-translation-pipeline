@@ -32,7 +32,7 @@
 ## 仓库结构
 
 - `swq-ai-translation-pipeline.php`：正式维护及部署取件来源，生产基线 `2026.12.18.2`；本地 P1 候选 `2026.12.20.2` 基于已冻结的 P0，统一正常文章翻译入口、目标语言写作规则与 GPT-6.2 Sol Extra High 请求；保留其他已配置模型的适配。
-- `swq-multilingual-relations.php`：P0/P1 本地候选 MU Plugin，统一文章/术语语言关联、正式标签名称精确匹配、以中文为基准的全语言标签合并、可恢复日志、历史 URL 跳转与系列分组关联。通过 SlyTranslate adapter、WordPress Abilities 和 REST 扩展接入原生流程。
+- `swq-multilingual-relations.php`：P0/P1 本地候选 MU Plugin，统一文章/术语语言关联、正式标签名称精确匹配、以中文为基准的全语言标签合并、可恢复日志、旧标签 ID 别名、精确缓存失效与系列分组关联。通过 SlyTranslate adapter、WordPress Abilities 和 REST 扩展接入原生流程。
 - `swq-blog-link-sanitizer-compatibility-test.php`：与独立博客链接清理插件配合的翻译流水线离线兼容性测试。链接清理插件的正式源码及独立测试由 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 维护。
 - `polylang-batch-zh-to-en-tags.php`：本地已退役的旧复制入口，保留安全退出提示。生产仍是 2026-12-09 的旧同步脚本，其 9778 个历史映射审计属于历史证据。P0 统一入口见下文。
 - `sources/`：分析和复现所需的源码快照；其中可能包含安装态第三方插件源码。

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.20.9
+ * Version: 2026.12.20.10
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -11,7 +11,6 @@ final class SWQ_Multilingual_Relations {
 	private const CANONICAL_TAG_LANGUAGE = 'zh';
 	private const PENDING = 'swq_ml_pending_tag_merge';
 	private const ALIASES = 'swq_ml_tag_aliases';
-	private const REDIRECTS = 'swq_ml_tag_redirects';
 	private static bool $locked = false;
 	private const SERIES_SOURCE_ORDER = '_swq_ml_series_source_order';
 	private static array $series_orders = [];
@@ -249,7 +248,7 @@ final class SWQ_Multilingual_Relations {
 	}
 
 	private static function option( string $key, $default = false ) {
-		// Journal and redirect options are non-autoloaded. Read fresh on the writer Host.
+		// Journal and alias options are non-autoloaded. Read fresh on the writer Host.
 		wp_cache_delete( $key, 'options' );
 		wp_cache_delete( 'notoptions', 'options' );
 		return get_option( $key, $default );
@@ -843,7 +842,7 @@ final class SWQ_Multilingual_Relations {
 			}
 			ksort( $term_snapshots );
 			if ( $a === $b ) {
-				return [ 'status' => 'already_merged', 'keep' => $a, 'remove' => [], 'redirects' => [] ];
+				return [ 'status' => 'already_merged', 'keep' => $a, 'remove' => [], 'cache_urls' => [] ];
 			}
 			$zh = self::CANONICAL_TAG_LANGUAGE;
 			if ( $preferred_zh ) {
@@ -862,7 +861,7 @@ final class SWQ_Multilingual_Relations {
 			}
 			$keep = self::map( $a + $b );
 			$remove = [];
-			$redirects = [];
+			$cache_urls = [];
 			$posts = [];
 			foreach ( $b as $lang => $old ) {
 				if ( $keep[$lang] === $old ) {
@@ -870,13 +869,10 @@ final class SWQ_Multilingual_Relations {
 				}
 				$new = $keep[$lang];
 				$remove[$old] = $new;
+				// Retain the old archive URL solely for precise cache invalidation after deletion.
 				$old_url = get_term_link( $old, 'post_tag' );
-				$new_url = get_term_link( $new, 'post_tag' );
-				if ( is_wp_error( $old_url ) || is_wp_error( $new_url ) || ! self::valid_archive_url( $old_url, $lang ) || ! self::valid_archive_url( $new_url, $lang ) ) {
-					return new WP_Error( 'swq_ml_url_invalid', 'Could not resolve the real tag URLs.' );
-				}
-				if ( self::url_key( $old_url ) !== self::url_key( $new_url ) ) {
-					$redirects[] = [ 'from' => $old_url, 'to' => $new_url, 'old_id' => $old, 'new_id' => $new ];
+				if ( is_string( $old_url ) && '' !== $old_url ) {
+					$cache_urls[] = $old_url;
 				}
 				$objects = get_objects_in_term( $old, 'post_tag' );
 				if ( is_wp_error( $objects ) ) {
@@ -902,7 +898,7 @@ final class SWQ_Multilingual_Relations {
 				}
 			}
 			ksort( $posts );
-			$plan = [ 'status' => 'prepared', 'left' => $left, 'right' => $right, 'target' => $target, 'name' => $name, 'preferred_zh' => $preferred_zh, 'a' => $a, 'b' => $b, 'keep' => $keep, 'remove' => $remove, 'terms' => $term_snapshots, 'posts' => $posts, 'redirects' => $redirects ];
+			$plan = [ 'status' => 'prepared', 'left' => $left, 'right' => $right, 'target' => $target, 'name' => $name, 'preferred_zh' => $preferred_zh, 'a' => $a, 'b' => $b, 'keep' => $keep, 'remove' => $remove, 'terms' => $term_snapshots, 'posts' => $posts, 'cache_urls' => $cache_urls ];
 			$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
 			return $plan;
 		} );
@@ -1051,7 +1047,7 @@ final class SWQ_Multilingual_Relations {
 		return true;
 	}
 
-	/** Recoverable forward-only merge: journal -> add -> verify -> link -> redirect -> delete -> verify. */
+	/** Recoverable forward-only merge: journal -> add -> verify -> link -> alias -> delete -> verify. */
 	private static function apply_plan( array $plan ) {
 		add_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX );
 		try {
@@ -1109,17 +1105,13 @@ final class SWQ_Multilingual_Relations {
 				if ( is_wp_error( $result ) ) {
 					return $result;
 				}
-				// Persist real URL redirects and aliases before any destructive operation.
-				$redirects = self::option( self::REDIRECTS, [] );
-				foreach ( $plan['redirects'] as $redirect ) {
-					$redirects[self::url_key( $redirect['from'] )] = $redirect['to'];
-				}
+				// Persist deleted-ID aliases before any destructive operation.
 				$aliases = self::option( self::ALIASES, [] );
 				foreach ( $plan['remove'] as $old => $new ) {
 					$aliases[$old] = $new;
 				}
-				if ( ! self::put_option( self::REDIRECTS, $redirects ) || ! self::put_option( self::ALIASES, $aliases ) ) {
-					return new WP_Error( 'swq_ml_journal_failed', 'Could not persist tag redirects and aliases before deletion.' );
+				if ( ! self::put_option( self::ALIASES, $aliases ) ) {
+					return new WP_Error( 'swq_ml_journal_failed', 'Could not persist tag aliases before deletion.' );
 				}
 				foreach ( $plan['remove'] as $old => $new ) {
 					if ( ! self::term( $old, 'post_tag' ) instanceof WP_Term ) {
@@ -1160,59 +1152,6 @@ final class SWQ_Multilingual_Relations {
 			return $plan;
 		} finally {
 			remove_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX );
-		}
-	}
-
-	private static function valid_archive_url( string $url, string $language ): bool {
-		$parts = wp_parse_url( $url );
-		$home = wp_parse_url( pll_home_url( $language ) );
-		return self::url_key( $url ) !== '' && ! empty( $parts['path'] ) && '/' !== $parts['path']
-			&& ! isset( $parts['query'] ) && ! isset( $parts['fragment'] )
-			&& strtolower( $parts['host'] ) === strtolower( $home['host'] ?? '' )
-			&& ( $parts['port'] ?? null ) === ( $home['port'] ?? null );
-	}
-
-	private static function url_key( string $url ): string {
-		$parts = wp_parse_url( $url );
-		if ( empty( $parts['host'] ) || ! in_array( $parts['scheme'] ?? '', [ 'http', 'https' ], true ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
-			return '';
-		}
-		$path = rtrim( $parts['path'] ?? '/', '/' );
-		$path = implode( '/', array_map( static fn( $segment ) => rawurlencode( rawurldecode( $segment ) ), explode( '/', $path ) ) );
-		return strtolower( $parts['host'] ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) . $path;
-	}
-
-	/** Same exact old URL on the same host. Follow an existing redirect if its target was later merged. */
-	public static function redirect_target( string $url ): string {
-		$redirects = self::option( self::REDIRECTS, [] );
-		$key = self::url_key( $url );
-		$seen = [];
-		$target = '';
-		while ( $key && isset( $redirects[$key] ) ) {
-			if ( isset( $seen[$key] ) ) {
-				return '';
-			}
-			$seen[$key] = true;
-			$target = $redirects[$key];
-			$key = self::url_key( $target );
-		}
-		return $target;
-	}
-
-	public static function redirect_deleted_tag(): void {
-		if ( ! is_404() || ! in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) ) {
-			return;
-		}
-		$host = sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) );
-		$uri = wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' );
-		$target = self::redirect_target( 'https://' . $host . $uri );
-		if ( $target ) {
-			$query = wp_parse_url( $uri, PHP_URL_QUERY );
-			if ( is_string( $query ) && '' !== $query ) {
-				$target .= ( str_contains( $target, '?' ) ? '&' : '?' ) . $query;
-			}
-			wp_redirect( $target, 301, 'SWQ Multilingual Relations' );
-			exit;
 		}
 	}
 
@@ -1515,7 +1454,6 @@ add_filter( 'rest_endpoints', static function ( array $endpoints ): array {
 	return $endpoints;
 }, 20 );
 
-add_action( 'template_redirect', [ SWQ_Multilingual_Relations::class, 'redirect_deleted_tag' ], 1 );
 
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
 	WP_CLI::add_command( 'swq multilingual history', static function ( $args, $options ) {
