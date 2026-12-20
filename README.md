@@ -67,6 +67,12 @@ OpenAI 正式翻译模型 `gpt-6.2-sol` 使用 Chat Completions 的 `reasoning_e
 
 P1 配套链接清理插件采用明确的已验证正文保留过滤器，本地依赖提交为 `560ae59d4467ffc751d5ac9354cf11977b5a760b`。P0 的 tag-merge 与缓存兼容 checkpoint 仍为配套版本。完整真实 WordPress、Connector、Polylang、WP-Cron、W3TC 隔离测试及生产只读哈希证据见 [P1 工程记录](analysis/multilingual-p1-20261220.md)。生产未部署，真实付费模型与日语内容质量验收须另行授权。
 
+## 多语言 P2 日语公共能力与上线准备
+
+P2 在已冻结的 P0/P1 基线上完成生产翻译配置、运行限制、历史标签关系的只读审计，以及真实隔离 WordPress、Polylang、TMS、Yoast、W3TC 三语域名公共能力验证。主流水线增加显式外部 Cron-only 模式（配合已建立的独立 CLI runner）；共享关系增加历史系列顺序预览和批准后执行的原生 PublishPress 入口。
+
+历史标签审计使用 `tools/p2-readonly-inventory.php`、`tools/p2-tag-audit.py` 和 `tools/p2-tag-preview.php`；后者在专用隔离库调用已有 P0 核心预览逻辑。原始生产快照不纳入 Git。缓存兼容 P2 checkpoint `4864c27126db029182c2be740c301954f9231960` 修复译文发布/撤回后其他语言页面的精准缓存失效。完整测试、审计数据及上线授权边界见 [P2 工程报告](analysis/multilingual-p2-20261220.md)。生产继续保持只读。
+
 ## 博客链接清理插件兼容性
 
 博客链接清理 MU Plugin 的正式源码、独立测试、安装说明和生产部署记录已迁至公开的 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 仓库。独立仓库初始提交为 [2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3](https://github.com/shuijingwan/wordpress-blog-link-sanitizer/commit/2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3)。源自本仓库的原始提交为 [b578ca7c409ace38b4a2307eb93efe10856aa5fd](https://github.com/shuijingwan/wordpress-ai-translation-pipeline/commit/b578ca7c409ace38b4a2307eb93efe10856aa5fd)。正式插件版本仍为 `2026.12.19.1`，原提交、独立仓库远端及只读核验的生产文件 SHA-256 均为 `069b7e83545d2790292abb730fb595df8fb7d71d7d0fd564ffe71152684144d8`。本次仓库归属调整未执行生产部署。

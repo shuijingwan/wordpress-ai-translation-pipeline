@@ -2,10 +2,16 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.2
+ * Version: 2026.12.20.3
  */
 
 defined( 'ABSPATH' ) || exit;
+
+// SlyTranslate detects native WP-Cron scheduling using DISABLE_WP_CRON.
+// Sites with a dedicated CLI runner may disable browser spawning independently.
+if ( defined( 'SWQ_EXTERNAL_CRON_ONLY' ) && SWQ_EXTERNAL_CRON_ONLY ) {
+	remove_action( 'init', 'wp_cron' );
+}
 
 final class SWQ_AI_Translation_Pipeline {
 
