@@ -21,3 +21,5 @@
 独立恢复 P3 审核备份的新本地库验证三篇正式原始 Gutenberg 使用 `prepare_client_translation` / `apply_client_translation` 保存流程、原生媒体附件创建和全部批准媒体文本、先草稿后公开、实际中文日期继承及源系列相对顺序。9448、13834、16915 实际公开正文 SHA-256 分别为 `a1ee2933c4f7502177672f6a3e4e65c992313ffe22f03ed773c809e3704ea2b1`、`ba487c4f2cd2ba4b70bea981de08ab73cf6be7376439d6665c5cefb363a4bc27`、`6143ff02a6738a7551dee9ddc640e5d30e362201f9d60669d34d06aff9006731`。全部零模型请求。P5 亦对正式 WPCode 保存接口、条件状态和原生 Polylang 公共模板标记进行隔离验证；实际生产公开 FSE 源内容经真实 WordPress 解析/序列化检验全部 12 类文本标记均存在。术语已生成译名的应用阶段显式禁止外部 HTTP，避免任何不可预期的额外付费或网络操作。
 
 P5 实际自定义代码审计还确认站点原有 `swq_blocked_posts_404_is_blocked()` 公开访问策略（文章仍为 publish 但返回真实 HTTP 404）。历史顺序预览现复用该已有策略，并排除密码保护文章。真实 WP-Cron 回归再次验证先后顺序、明确公开范围、失败及恢复规则。该维护入口不启动 P5 历史翻译。
+
+实际生产 PublishPress 公共选项及选用的三个视觉布局包含独立的中文公共文本（系列部分、导航按钮、系列列表），文章浏览量选项包含 `Views:`。新增标准 `site-languages/wpml-config.xml` 声明原生 Polylang 可翻译的系列模板及浏览量标签选项；实际视觉布局仅使用现有 PublishPress 公开字段过滤器与 Polylang 字符串目录，继续保留 WPCode 当前公共界面维护入口。真实本地 WordPress/Polylang 原生 XML 选项测试、三种实际 PublishPress 设置过滤器、原有中文内容及布局样式保持均通过。以后新增语言可在同一正式原生字符串目录维护。

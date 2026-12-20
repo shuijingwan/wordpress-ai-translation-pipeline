@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<wpml-config>
+    <admin-texts>
+        <key name="org_series_options">
+            <key name="series_meta_template" />
+            <key name="series_meta_excerpt_template" />
+            <key name="series_post_nav_template" />
+            <key name="series_firstpost_nav_custom_text" />
+            <key name="series_toc_title" />
+        </key>
+        <key name="post_views_counter_settings_display">
+            <key name="label" />
+        </key>
+    </admin-texts>
+</wpml-config>
