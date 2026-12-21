@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.20.10
+ * Version: 2026.12.21.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -217,10 +217,29 @@ final class SWQ_AI_Translation_Pipeline {
 		return $response;
 	}
 
+	/** Independent automatic term work uses the same request identity and durable receipts. */
+	public static function with_automatic_receipts( array $scope, callable $callback ) {
+		$previous = self::$history_receipts;
+		$context = self::$translation_context;
+		self::$history_receipts = $scope;
+		self::$translation_context = [ 'automatic_source_id' => $scope['source_id'], 'target_language' => $scope['target'], 'object_kind' => $scope['object_kind'] ?? 'post' ];
+		try { return $callback(); } finally { self::$history_receipts = $previous; self::$translation_context = $context; }
+	}
+
+	/** A term is a shared object even when several new articles request its translation. */
+	public static function with_automatic_term_identity( int $term_id, callable $callback ) {
+		if ( 'swq_ml_auto_api_' !== ( self::$history_receipts['receipt_prefix'] ?? '' ) ) { return $callback(); }
+		$scope = self::$history_receipts;
+		$scope['source_id'] = $term_id;
+		$scope['plan'] = hash( 'sha256', 'automatic-term:' . $term_id );
+		$scope['object_kind'] = 'term';
+		return self::with_automatic_receipts( $scope, $callback );
+	}
+
 	/** Non-autoloaded durable receipts retain only response body/status, never authorization headers. */
 	private static function history_receipt_key( array $args ): string {
 		$scope = self::$history_receipts;
-		return 'swq_ml_history_api_' . hash( 'sha256', serialize( [ $scope['plan'], $scope['source_id'], $scope['target'], $args['body'] ?? '' ] ) );
+		return ( $scope['receipt_prefix'] ?? 'swq_ml_history_api_' ) . hash( 'sha256', serialize( [ $scope['plan'], $scope['source_id'], $scope['target'], $args['body'] ?? '' ] ) );
 	}
 
 	private static function history_request_receipt( $preempt, array $args ) {
@@ -243,6 +262,7 @@ final class SWQ_AI_Translation_Pipeline {
 			return self::guard_openai_response( $receipt['response'], $args, false );
 		}
 		$receipt = [ 'status' => 'sent', 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false, 'plan' => self::$history_receipts['plan'], 'post_id' => self::$history_receipts['source_id'], 'target' => self::$history_receipts['target'], 'sent_at' => gmdate( 'c' ) ];
+		if ( ! empty( self::$history_receipts['receipt_prefix'] ) ) { $receipt['object_kind'] = self::$history_receipts['object_kind'] ?? 'post'; }
 		if ( ! add_option( $key, $receipt, '', false ) || self::fresh_queue_job( $key ) !== $receipt ) { return new WP_Error( 'swq_history_api_receipt_failed', 'Could not persist the request receipt before model transport.' ); }
 		self::trace_event( 'history_api_request_sent', [ 'receipt' => $key, 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false ] );
 		return false;
@@ -437,6 +457,7 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 		$previous_context = self::$translation_context;
 		self::$translation_context = [ 'post_id' => $post_id, 'target_language' => sanitize_key( $input['target_language'] ?? '' ) ];
+		if ( 'swq_ml_auto_api_' === ( self::$history_receipts['receipt_prefix'] ?? '' ) ) { self::$translation_context['operation'] = 'automatic_post'; }
 		self::trace_event( 'article_entry', self::$translation_context );
 		try {
 			return self::with_translation_model( $input, static fn() => self::run_full_article_job( $input ) );
@@ -592,6 +613,7 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( 'publish' !== $new || 'publish' === $old || ! $post instanceof WP_Post || '1' !== get_option( 'slytranslate_new_post', '0' ) ) {
 			return;
 		}
+		if ( class_exists( 'SWQ_Multilingual_Relations' ) && SWQ_Multilingual_Relations::auto_configured() ) { return; }
 		$previous_user = get_current_user_id();
 		// A scheduled WordPress publication runs without a browser session. The
 		// source author is the natural actor; never silently use an administrator.
@@ -650,7 +672,7 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! empty( $input['background'] ) && SlyTranslate\TranslationQueue::is_available() ) {
 			return self::with_translation_model( $input, static function () use ( $ids, $to, $input, $summary ) {
 				$input['model_slug'] = self::$selected_model;
-				$input = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug', 'history_plan' ] ) );
+				$input = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug', 'history_plan', 'auto_task' ] ) );
 				$queued = SlyTranslate\TranslationQueue::enqueue_bulk( $ids, $to, $input );
 				return is_wp_error( $queued ) ? $queued : $summary + [ 'queued' => true, 'job_id' => $queued['job_id'] ];
 			} );
@@ -741,7 +763,9 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 			wp_set_current_user( absint( $job['user_id'] ?? 0 ) );
 			$input = (array) $job['options'];
-			self::$history_receipts = class_exists( 'SWQ_Multilingual_Relations' ) ? SWQ_Multilingual_Relations::history_worker_scope( $job['target_language'], (string) $job_id, $post_id, (string) ( $input['history_plan'] ?? '' ) ) : null;
+			$scope = class_exists( 'SWQ_Multilingual_Relations' ) ? ( ! empty( $input['auto_task'] ) ? SWQ_Multilingual_Relations::auto_worker_scope( $job['target_language'], (string) $job_id, $post_id, (string) $input['auto_task'] ) : SWQ_Multilingual_Relations::history_worker_scope( $job['target_language'], (string) $job_id, $post_id, (string) ( $input['history_plan'] ?? '' ) ) ) : null;
+			if ( is_wp_error( $scope ) ) { return; }
+			self::$history_receipts = $scope;
 			if ( self::$history_receipts && empty( self::$history_receipts['allowed'] ) ) { return; }
 			$input['post_id'] = $post_id;
 			$input['target_language'] = $job['target_language'];
@@ -781,7 +805,7 @@ final class SWQ_AI_Translation_Pipeline {
 			wp_set_current_user( $previous_user );
 			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
 		}
-		if ( $history && ! empty( $history['allowed'] ) ) { SWQ_Multilingual_Relations::history_tick( $history['target'] ); }
+		if ( $history && ! empty( $history['allowed'] ) ) { SWQ_Multilingual_Relations::history_tick( $history['coordinator'] ?? $history['target'] ); }
 	}
 
 	public static function handle_single_translate(): void {

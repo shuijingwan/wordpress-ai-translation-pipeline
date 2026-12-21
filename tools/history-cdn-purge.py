@@ -3,22 +3,25 @@
 import fcntl, importlib.util, json, os, pathlib, subprocess, sys, time
 from urllib.parse import urlsplit
 b = pathlib.Path(sys.argv[1]); target = sys.argv[2]
+mode = sys.argv[3] if len(sys.argv) > 3 else 'history'
+assert mode in ('history', 'auto')
+prefix = mode + '-cdn'
 assert b.is_dir() and b.stat().st_mode & 0o777 == 0o700 and b.stat().st_uid == 0
 os.umask(0o077)
-lock = open(str(b / 'history-cdn.lock'), 'a')
+lock = open(str(b / (prefix + '.lock')), 'a')
 try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError: sys.exit(0)
 def save(path, value):
     temp = path.with_suffix('.tmp'); temp.write_text(json.dumps(value, ensure_ascii=False)); os.replace(str(temp), str(path))
-state_file = b / 'history-cdn-state.json'; offsets = json.loads(state_file.read_text()) if state_file.exists() else {'offset': 0}
-offset = offsets['offset']; receipt_path = b / ('history-cdn-batch-%04d.json' % offset)
+state_file = b / (prefix + '-state.json'); offsets = json.loads(state_file.read_text()) if state_file.exists() else {'offset': 0}
+offset = offsets['offset']; receipt_path = b / (prefix + '-batch-%04d.json' % offset)
 if receipt_path.exists(): receipt = json.loads(receipt_path.read_text())
 else:
-    args = ['/usr/local/php/bin/php','/usr/local/bin/wp','--allow-root','--path=/data/wwwroot/www.shuijingwanwq.com','--url=https://www.shuijingwanwq.com','--user=1','eval-file',str(b/'history-cdn-manifest.php'),target,str(offset)]
+    args = ['/usr/local/php/bin/php','/usr/local/bin/wp','--allow-root','--path=/data/wwwroot/www.shuijingwanwq.com','--url=https://www.shuijingwanwq.com','--user=1','eval-file',str(b/'history-cdn-manifest.php'),target,str(offset),mode]
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=60); data = json.loads(p.stdout.decode())
     if not data['records']:
         if data['status'] == 'completed' and offset == data['published']:
-            save(b/'history-cdn-complete.json', {'plan':data['plan'],'published':offset})
+            save(b/(prefix+'-complete.json'), {'plan':data['plan'],'published':offset})
         sys.exit(0)
     if 'plan' in offsets and offsets['plan'] != data['plan']: raise RuntimeError('Unexpected history scope')
     urls = {'edgeone': [], 'cloudflare': []}
@@ -29,10 +32,19 @@ else:
             if parsed.hostname == 'www.shuijingwanwq.com': urls['edgeone'].append(url)
             elif parsed.hostname in ('en.shuijingwanwq.com','ja.shuijingwanwq.com'): urls['cloudflare'].append(url)
             else: raise RuntimeError('Unconfigured CDN host')
-    receipt = {'plan':data['plan'],'offset':offset,'count':len(data['records']),'source_ids':[x['source_id'] for x in data['records']], 'providers':{key:{'state':'prepared','urls':list(dict.fromkeys(value))} for key,value in urls.items()}}
+    providers = {}
+    for provider, value in urls.items():
+        exact = list(dict.fromkeys(value))
+        if mode == 'auto':
+            for i in range(0, len(exact), 20):
+                providers[f'{provider}:{i // 20}'] = {'state': 'prepared', 'urls': exact[i:i + 20]}
+        else:
+            providers[provider] = {'state': 'prepared', 'urls': exact}
+    receipt = {'plan':data['plan'],'offset':offset,'count':len(data['records']),'source_ids':[x['source_id'] for x in data['records']], 'providers':providers}
     save(receipt_path, receipt)
 spec = importlib.util.spec_from_file_location('p6_cdn_clients', str(b/'edgeone-purge-urls.py')); cdn = importlib.util.module_from_spec(spec); spec.loader.exec_module(cdn)
-for provider, item in receipt['providers'].items():
+for label, item in receipt['providers'].items():
+    provider = label.split(':', 1)[0]
     if item['state'] == 'success' or not item['urls']: continue
     if item['state'] == 'sent': raise RuntimeError('Unconfirmed prior exact purge; inspect persistent receipt before replay')
     if provider == 'edgeone':
@@ -52,6 +64,6 @@ for provider, item in receipt['providers'].items():
     else:
         token,=cdn.read_secret('/etc/go-tour/cloudflare.env',('CF_Token',)); client=cdn.CloudflareClient(token,cdn.UrllibTransport()); zone=client.resolve_zone('shuijingwanwq.com')
         item['state']='sent';save(receipt_path,receipt);client.purge_files(zone,item['urls']);item['state']='success';save(receipt_path,receipt)
-    print('PASS exact history CDN',provider,len(item['urls']))
+    print('PASS exact '+mode+' CDN',provider,len(item['urls']))
 if all(item['state']=='success' or not item['urls'] for item in receipt['providers'].values()):
     save(state_file,{'offset':offset+receipt['count'],'plan':receipt['plan'],'last_sources':receipt['source_ids']});print('PASS durable cache progress',offset+receipt['count'])
