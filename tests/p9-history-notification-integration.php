@@ -26,10 +26,18 @@ function p9_dispatch_notice( string $id, bool $advance_clock = false ): void {
 	do_action( P9_HOOK, $id );
 }
 function p9_capture_mail( array &$messages, bool &$accept ): void {
-	add_filter( 'pre_wp_mail', static function ( $pre, $atts ) use ( &$messages, &$accept ) {
-		if ( str_starts_with( $atts['subject'], '[博客历史翻译阻断]' ) ) { $messages[] = $atts; return $accept; }
-		return true;
-	}, PHP_INT_MAX, 2 );
+	// Use real WordPress Cron dispatch and the production state machine, with
+	// a simulated SMTP transport. No network or installed credential is needed.
+	remove_action( P9_HOOK, [ SWQ_Multilingual_Relations::class, 'history_notice_send' ], 10 );
+	add_action( P9_HOOK, static function ( string $id ) use ( &$messages, &$accept ) {
+		SWQ_Multilingual_Relations::history_notice_send( $id, static function ( string $to, string $subject, string $message ) use ( &$messages, &$accept ) {
+			global $wpdb;
+			$translation_lock = 'swq_ml_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix ), 0, 48 );
+			p9_check( '1' === (string) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_FREE_LOCK(%s)', $translation_lock ) ), 'mail runs outside the shared translation mutex' );
+			$messages[] = compact( 'to', 'subject', 'message' );
+			return $accept ? 'accepted' : 'failed';
+		} );
+	}, 10, 1 );
 }
 
 if ( 'restart' === ( $argv[2] ?? '' ) ) {
@@ -69,25 +77,10 @@ if ( 'restart' === ( $argv[2] ?? '' ) ) {
 	p9_check( ! $messages, 'terminal events cannot resend after restart' );
 	$pending = $state['pending'];
 	p9_check( 'pending' === get_option( P9_PREFIX . $pending )['status'] && 1 === get_option( P9_PREFIX . $pending )['attempts'] && (bool) wp_next_scheduled( P9_HOOK, [ $pending ] ), 'failed first attempt and retry schedule survive restart' );
-	// Exercise the actual PHPMailer timeout hook without opening an SMTP socket.
-	require_once ABSPATH . WPINC . '/PHPMailer/PHPMailer.php';
-	require_once ABSPATH . WPINC . '/PHPMailer/SMTP.php';
-	require_once ABSPATH . WPINC . '/PHPMailer/Exception.php';
-	$mailer = new PHPMailer\PHPMailer\PHPMailer(); $mailer->isSMTP();
-	$mailer->Timeout = 30; $smtp = $mailer->getSMTPInstance(); $smtp->Timelimit = 40; $smtp->setTimeout( 35 );
-	add_filter( 'pre_wp_mail', static function ( $pre, $atts ) use ( $mailer, $smtp ) {
-		global $wpdb;
-		$translation_lock = 'swq_ml_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix ), 0, 48 );
-		p9_check( '1' === (string) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_FREE_LOCK(%s)', $translation_lock ) ), 'mail runs outside the shared translation mutex' );
-		do_action( 'phpmailer_init', $mailer );
-		p9_check( 5 === $mailer->Timeout && 5 === $smtp->Timelimit, 'SMTP connect and command timeout bounded' );
-		$smtp->setTimeout( 5 ); // PHPMailer normally sets this before connection.
-		return $pre;
-	}, PHP_INT_MAX, 2 );
 	p9_dispatch_notice( $pending, true );
 	p9_dispatch_notice( $pending );
 	p9_check( count( $messages ) === 1 && 'accepted' === get_option( P9_PREFIX . $pending )['status'] && 2 === get_option( P9_PREFIX . $pending )['attempts'], 'definite failed send resumes once after restart' );
-	p9_check( 30 === $mailer->Timeout && 40 === $smtp->Timelimit && 35 === $smtp->getTimeout(), 'original PHPMailer timeouts restored for other WordPress mail' );
+	p9_check( ! isset( get_option( P9_PREFIX . $pending )['last_failure'] ), 'successful retry clears the controlled failure reason' );
 	p9_dispatch_notice( $state['interrupted'] );
 	p9_check( count( $messages ) === 1 && 'uncertain' === get_option( P9_PREFIX . $state['interrupted'] )['status'], 'interrupted send becomes uncertain without automatic duplicate' );
 	p9_check( $run === get_option( 'swq_ml_history_run_ja' ), 'restart retries leave translation run byte-identical' );
@@ -101,13 +94,19 @@ if ( 'restart' === ( $argv[2] ?? '' ) ) {
 	$wp_query = new WP_Query( [ 'post_type' => 'post', 'p' => (int) $run['ids'][0], 'lang' => 'zh' ] );
 	p9_check( is_single() && 'test-loader' === apply_filters( 'wpcode_snippet_output', 'test-loader', $snippet ), 'P8 ordinary article loader preserved' );
 	$wp_query = $original_query;
+	$ordinary_calls = 0;
+	add_filter( 'pre_wp_mail', static function ( $pre, $atts ) use ( &$ordinary_calls ) {
+		if ( 'P9 ordinary WordPress email regression' === $atts['subject'] ) { ++$ordinary_calls; }
+		return true;
+	}, PHP_INT_MAX, 2 );
+	p9_check( true === wp_mail( 'fixture@swq-p0.test', 'P9 ordinary WordPress email regression', 'local only' ) && 1 === $ordinary_calls && 1 === count( $messages ), 'ordinary WordPress mail still follows its original hooks' );
 	echo "PASS P9 restart verification; no real mail or external HTTP\n";
 	return;
 }
 
 require __DIR__ . '/p1-pipeline-integration.php';
 $messages = []; $accept = true; p9_capture_mail( $messages, $accept );
-update_option( P9_EMAIL, 'admin@swq-p0.test', false );
+update_option( P9_EMAIL, 'admin@shuijingwanwq.com', false );
 update_option( 'slytranslate_new_post', '0' ); update_option( 'slytranslate_translate_terms', '0' );
 // Change a visible URL in the simulated bad response, so the strict URL check
 // (rather than the earlier HTML attribute/markup check) provides the error.
@@ -161,7 +160,7 @@ p9_check( (bool) wp_next_scheduled( P9_HOOK, [ $id ] ), 'separate existing WP-Cr
 p9_dispatch_notice( $id );
 p9_check( count( $messages ) === 1 && 'accepted' === get_option( P9_PREFIX . $id )['status'], 'one transport acceptance recorded' );
 $mail_body = $messages[0]['message'];
-p9_check( $messages[0]['to'] === 'admin@swq-p0.test' && str_contains( $mail_body, get_permalink( $history[1] ) ) && str_contains( $mail_body, 'post=' . $history[1] . '&action=edit' ) && str_contains( $mail_body, get_the_title( $history[1] ) ) && str_contains( $mail_body, '北京时间' ) && str_contains( $mail_body, '已完成：1' ) && str_contains( $mail_body, '剩余：1' ) && str_contains( $mail_body, 'swq_openai_url_drift' ) && ! str_contains( $mail_body, 'offline-fixture-placeholder' ) && ! str_contains( $mail_body, '<slytranslate-output>' ), 'email contains required actual identifiers and safe explanation' );
+p9_check( $messages[0]['to'] === 'admin@shuijingwanwq.com' && str_contains( $mail_body, get_permalink( $history[1] ) ) && str_contains( $mail_body, 'post=' . $history[1] . '&action=edit' ) && str_contains( $mail_body, get_the_title( $history[1] ) ) && str_contains( $mail_body, '北京时间' ) && str_contains( $mail_body, '已完成：1' ) && str_contains( $mail_body, '剩余：1' ) && str_contains( $mail_body, 'swq_openai_url_drift' ) && ! str_contains( $mail_body, 'offline-fixture-placeholder' ) && ! str_contains( $mail_body, '<slytranslate-output>' ), 'email contains required actual identifiers and safe explanation' );
 for ( $i = 0; $i < 3; ++$i ) { SWQ_Multilingual_Relations::history_tick( 'ja' ); p9_dispatch_notice( $id ); }
 p9_check( count( $messages ) === 1 && count( p9_notices() ) === 1 && $before_send === get_option( 'swq_ml_history_run_ja' ) && $n === count( $requests ), 'persistent block and repeated delivery do not resend or affect plan/API' );
 
@@ -192,7 +191,7 @@ p9_check( 'blocked' === $run['status'] && p9_notices() === $previous, 'no recipi
 // Simulate a pre-P9 blocked run and native receipt without stored error code.
 $old = get_option( 'swq_ml_history_run_de' ); unset( $old['error']['event_id'] ); update_option( 'swq_ml_history_run_de', $old, false );
 $job_key = 'slytranslate_queue_job_' . $old['job_id']; $job = get_option( $job_key ); unset( $job['results'][0]['error_code'] ); update_option( $job_key, $job, false );
-update_option( P9_EMAIL, 'admin@swq-p0.test', false ); SWQ_Multilingual_Relations::history_tick( 'de' );
+update_option( P9_EMAIL, 'admin@shuijingwanwq.com', false ); SWQ_Multilingual_Relations::history_tick( 'de' );
 $de = p9_new_notice( $previous ); $de_notice = get_option( P9_PREFIX . $de );
 p9_check( 'de' === $de_notice['target'] && $de_notice['source_id'] === $de_source && 'swq_openai_url_drift' === $de_notice['native_code'], 'fourth language existing blocked run and exact legacy URL diagnostic recognized' );
 

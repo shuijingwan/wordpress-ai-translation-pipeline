@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.21.3
+ * Version: 2026.12.21.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -17,6 +17,11 @@ final class SWQ_Multilingual_Relations {
 	private const HISTORY_NOTICE_PREFIX = 'swq_ml_history_notice_event_';
 	private const HISTORY_NOTICE_EMAIL = 'swq_ml_history_notice_email';
 	private const HISTORY_NOTICE_ATTEMPTS = 3;
+	private const HISTORY_NOTICE_SMTP_ADDRESS = 'admin@shuijingwanwq.com';
+	private const HISTORY_NOTICE_SMTP_HOST = 'smtp.exmail.qq.com';
+	private const HISTORY_NOTICE_SMTP_PORT = 465;
+	private const HISTORY_NOTICE_SMTP_TIMEOUT = 10;
+	private const HISTORY_NOTICE_SMTP_PASSWORD_FILE = '/etc/swq-wordpress-p9/smtp-password';
 	private static array $series_orders = [];
 	private static bool $ordering_series = false;
 	private static array $first_publication_tags = [];
@@ -940,7 +945,7 @@ final class SWQ_Multilingual_Relations {
 	 * from a blocked transition. Existing blocked runs use the same durable key. */
 	private static function history_notice_ensure( array $run ): void {
 		try {
-			if ( 'blocked' !== ( $run['status'] ?? '' ) || ! is_email( self::option( self::HISTORY_NOTICE_EMAIL, '' ) ) ) { return; }
+			if ( 'blocked' !== ( $run['status'] ?? '' ) || self::HISTORY_NOTICE_SMTP_ADDRESS !== self::option( self::HISTORY_NOTICE_EMAIL, '' ) ) { return; }
 			$id = hash( 'sha256', serialize( [ $run['target'], $run['plan'], $run['cursor'], $run['job_id'], $run['error'] ] ) );
 			$key = self::HISTORY_NOTICE_PREFIX . $id;
 			$notice = self::option( $key, [] );
@@ -967,10 +972,78 @@ final class SWQ_Multilingual_Relations {
 		}
 	}
 
+	/** A private, non-symlink, owner-only password file outside the web root. */
+	private static function history_notice_smtp_password( string $path ): ?string {
+		$directory = dirname( $path );
+		clearstatcache( true, $path );
+		if ( ! function_exists( 'posix_geteuid' ) || realpath( $path ) !== $path || ! is_file( $path ) || realpath( $directory ) !== $directory ) { return null; }
+		$uid = posix_geteuid();
+		if ( fileowner( $path ) !== $uid || fileowner( $directory ) !== $uid || ( fileperms( $path ) & 0777 ) !== 0600 || ( fileperms( $directory ) & 0777 ) !== 0700 ) { return null; }
+		$password = @file_get_contents( $path, false, null, 0, 1025 );
+		if ( ! is_string( $password ) || '' === $password || strlen( $password ) > 1024 || preg_match( '/[\x00\r\n]/', $password ) ) { return null; }
+		return $password;
+	}
+
+	/** Use the WordPress-bundled PHPMailer in an independent SMTP instance.
+	 * No wp_mail filters, shared mailer, local sendmail or alternative transport. */
+	private static function history_notice_smtp_mailer( #[\SensitiveParameter] string $password, string $to, string $subject, string $body ): PHPMailer\PHPMailer\PHPMailer {
+		if ( ! class_exists( 'PHPMailer\\PHPMailer\\PHPMailer' ) ) { require_once ABSPATH . WPINC . '/PHPMailer/PHPMailer.php'; }
+		if ( ! class_exists( 'PHPMailer\\PHPMailer\\SMTP' ) ) { require_once ABSPATH . WPINC . '/PHPMailer/SMTP.php'; }
+		if ( ! class_exists( 'PHPMailer\\PHPMailer\\Exception' ) ) { require_once ABSPATH . WPINC . '/PHPMailer/Exception.php'; }
+		$mailer = new PHPMailer\PHPMailer\PHPMailer( false );
+		$mailer->isSMTP();
+		$mailer->Host = self::HISTORY_NOTICE_SMTP_HOST;
+		$mailer->Port = self::HISTORY_NOTICE_SMTP_PORT;
+		$mailer->SMTPSecure = PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_SMTPS;
+		$mailer->SMTPAutoTLS = false;
+		$mailer->SMTPAuth = true;
+		$mailer->Username = self::HISTORY_NOTICE_SMTP_ADDRESS;
+		$mailer->Password = $password;
+		$mailer->SMTPDebug = 0;
+		$mailer->SMTPKeepAlive = false;
+		$mailer->Timeout = self::HISTORY_NOTICE_SMTP_TIMEOUT;
+		$smtp = $mailer->getSMTPInstance();
+		$smtp->setTimeout( self::HISTORY_NOTICE_SMTP_TIMEOUT );
+		$smtp->Timelimit = self::HISTORY_NOTICE_SMTP_TIMEOUT;
+		$mailer->SMTPOptions = [ 'ssl' => [ 'verify_peer' => true, 'verify_peer_name' => true, 'allow_self_signed' => false, 'peer_name' => self::HISTORY_NOTICE_SMTP_HOST ] ];
+		$mailer->CharSet = 'UTF-8';
+		$mailer->isHTML( false );
+		$mailer->setFrom( self::HISTORY_NOTICE_SMTP_ADDRESS, '博客历史翻译通知' );
+		$mailer->addAddress( $to );
+		$mailer->Subject = $subject;
+		$mailer->Body = $body;
+		return $mailer;
+	}
+
+	/** Return only a controlled delivery status; never log SMTP replies or secrets. */
+	private static function history_notice_smtp_send( string $to, string $subject, string $body ): string {
+		$password = self::history_notice_smtp_password( self::HISTORY_NOTICE_SMTP_PASSWORD_FILE );
+		if ( null === $password || self::HISTORY_NOTICE_SMTP_ADDRESS !== $to ) { return 'configuration_error'; }
+		$mailer = self::history_notice_smtp_mailer( $password, $to, $subject, $body );
+		unset( $password );
+		try {
+			return $mailer->send() ? 'accepted' : 'failed';
+		} finally {
+			$mailer->Password = '';
+			$mailer->smtpClose();
+		}
+	}
+
+	/** A separate, explicitly invoked CLI acceptance test, with no translation writes. */
+	public static function history_notice_smtp_test() {
+		if ( PHP_SAPI !== 'cli' || ! current_user_can( 'manage_options' ) ) { return new WP_Error( 'swq_history_notice_forbidden', 'The SMTP test requires an authorized CLI administrator.' ); }
+		try {
+			$result = self::history_notice_smtp_send( self::HISTORY_NOTICE_SMTP_ADDRESS, '[博客历史翻译通知] SMTP 投递测试', '这是一封 P9 独立 SMTP 投递测试邮件，请确认实际收到。' );
+		} catch ( Throwable $e ) {
+			$result = 'uncertain';
+		}
+		return 'accepted' === $result ? [ 'status' => 'accepted', 'recipient' => self::HISTORY_NOTICE_SMTP_ADDRESS ] : new WP_Error( 'swq_history_notice_smtp_' . $result, 'The SMTP test was not confirmed accepted. Check credentials and transport settings locally.' );
+	}
+
 	/** Separate CLI Cron event, never a mail request under the translation mutex.
-	 * Persist the claim before wp_mail. An interrupted send is ambiguous and is
+	 * Persist the claim before SMTP. An interrupted send is ambiguous and is
 	 * recorded for review rather than automatically risking a duplicate message. */
-	public static function history_notice_send( string $id ): void {
+	public static function history_notice_send( string $id, ?callable $deliver = null ): void {
 		if ( PHP_SAPI !== 'cli' || self::$locked || ! preg_match( '/\A[a-f0-9]{64}\z/', $id ) ) { return; }
 		global $wpdb;
 		$lock = 'swq_notice_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix . ':' . $id ), 0, 48 );
@@ -986,7 +1059,7 @@ final class SWQ_Multilingual_Relations {
 			}
 			if ( $notice['next_at'] > time() ) { self::history_notice_schedule( $id, $notice['next_at'] ); return; }
 			$to = self::option( self::HISTORY_NOTICE_EMAIL, '' );
-			if ( ! is_email( $to ) ) { return; }
+			if ( self::HISTORY_NOTICE_SMTP_ADDRESS !== $to ) { return; }
 			++$notice['attempts'];
 			$notice['status'] = 'sending';
 			$notice['last_attempt_at'] = time();
@@ -1006,27 +1079,15 @@ final class SWQ_Multilingual_Relations {
 				'底层错误：' . ( $notice['native_code'] ?: ( 'history_native_item_failed' === $notice['code'] ? '原生回执未保存错误代码' : $notice['code'] ) ),
 				'说明：' . $notice['explanation'], '通知事件：' . $id,
 			] );
-			// Prefer a local mail submission service. Bound SMTP operations if an
-			// existing wp_mail integration uses PHPMailer SMTP rather than sendmail.
-			$restore_timeout = null;
-			$limit = static function ( $mailer ) use ( &$restore_timeout ) {
-				if ( 'smtp' !== $mailer->Mailer ) { return; }
-				$smtp = $mailer->getSMTPInstance();
-				$old_timeout = $mailer->Timeout; $old_limit = $smtp->Timelimit; $old_smtp_timeout = $smtp->getTimeout();
-				$restore_timeout = static function () use ( $mailer, $smtp, $old_timeout, $old_limit, $old_smtp_timeout ) {
-					$mailer->Timeout = $old_timeout; $smtp->Timelimit = $old_limit; $smtp->setTimeout( $old_smtp_timeout );
-				};
-				$mailer->Timeout = 5; $smtp->Timelimit = 5;
-			};
-			add_action( 'phpmailer_init', $limit, PHP_INT_MAX );
+			$deliver = $deliver ?? [ self::class, 'history_notice_smtp_send' ];
 			try {
-				$accepted = wp_mail( $to, '[博客历史翻译阻断] ' . $notice['target'] . ' / ID ' . $notice['source_id'], $body, [ 'Content-Type: text/plain; charset=UTF-8' ] );
-				$notice['status'] = $accepted ? 'accepted' : ( $notice['attempts'] >= self::HISTORY_NOTICE_ATTEMPTS ? 'exhausted' : 'pending' );
+				$result = $deliver( $to, '[博客历史翻译阻断] ' . $notice['target'] . ' / ID ' . $notice['source_id'], $body );
+				$notice['status'] = 'accepted' === $result ? 'accepted' : ( $notice['attempts'] >= self::HISTORY_NOTICE_ATTEMPTS ? 'exhausted' : 'pending' );
+				if ( 'accepted' === $result ) { unset( $notice['last_failure'] ); }
+				else { $notice['last_failure'] = 'configuration_error' === $result ? 'smtp_configuration_error' : 'smtp_failed'; }
 			} catch ( Throwable $e ) {
 				$notice['status'] = 'uncertain';
-			} finally {
-				remove_action( 'phpmailer_init', $limit, PHP_INT_MAX );
-				if ( $restore_timeout ) { $restore_timeout(); }
+				$notice['last_failure'] = 'smtp_outcome_uncertain';
 			}
 			if ( self::put_option( $key, $notice ) && 'pending' !== $notice['status'] ) { wp_clear_scheduled_hook( self::HISTORY_NOTICE_HOOK, [ $id ] ); }
 		} catch ( Throwable $e ) {
@@ -2199,6 +2260,12 @@ add_action( 'set_object_terms', [ SWQ_Multilingual_Relations::class, 'auto_added
 add_action( 'shutdown', [ SWQ_Multilingual_Relations::class, 'auto_flush_unclaimed_tags' ] );
 
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	WP_CLI::add_command( 'swq multilingual history-notice-test', static function ( $args, $options ) {
+		if ( ! isset( $options['execute'] ) ) { WP_CLI::error( 'Explicit --execute is required for a real SMTP test email.' ); }
+		$result = SWQ_Multilingual_Relations::history_notice_smtp_test();
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
+	} );
 	WP_CLI::add_command( 'swq multilingual auto', static function ( $args, $options ) {
 		$result = 'resume' === ( $args[0] ?? 'status' ) ? SWQ_Multilingual_Relations::auto_resume( $options['task'] ?? '', sanitize_key( $options['target'] ?? '' ) ) : SWQ_Multilingual_Relations::auto_status( (int) ( $options['source'] ?? 0 ) );
 		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
