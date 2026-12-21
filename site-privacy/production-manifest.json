@@ -28,6 +28,15 @@
       "location": "site_wide_header",
       "priority": 10,
       "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    "shared": {
+      "id": 19367,
+      "title": "修复多域名动态首页链接",
+      "sha256": "de71a8ffe66b79469fb5c708c56a8feda66890ee61c11bf530b2ab02332ef268",
+      "code_type": "php",
+      "location": "everywhere",
+      "priority": 10,
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
     }
   },
   "policies": {

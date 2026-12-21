@@ -4,6 +4,39 @@ if ( ! defined( 'WP_CLI' ) || ! WP_CLI || wp_get_environment_type() !== 'local' 
 	throw new RuntimeException( 'P8 local fixture only.' );
 }
 add_filter( 'pre_http_request', static fn() => new WP_Error( 'p8_fixture_no_external_http' ), PHP_INT_MAX );
+if ( $args[0] === 'extend-policy' ) {
+	$out = $args[1];
+	$manifest = json_decode( file_get_contents( $out . '/fixture-manifest.json' ), true, 512, JSON_THROW_ON_ERROR );
+	$group = pll_get_post_translations( $manifest['policies']['zh']['id'] );
+	foreach ( $manifest['policies'] as $lang => $policy ) {
+		if ( ( $group[ $lang ] ?? null ) !== $policy['id'] ) {
+			throw new RuntimeException( 'Apply the three-language privacy configuration first.' );
+		}
+	}
+	if ( ! isset( $group['de'] ) ) {
+		$id = wp_insert_post( [ 'post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'Datenschutzerklärung', 'post_name' => 'p8-datenschutz',
+			'post_content' => '<!-- wp:heading {"anchor":"privacy-choices"} --><h2 class="wp-block-heading" id="privacy-choices">Datenschutzeinstellungen</h2><!-- /wp:heading --><!-- wp:paragraph --><p><a href="/">Zur Startseite</a></p><!-- /wp:paragraph -->' ], true );
+		if ( is_wp_error( $id ) ) {
+			throw new RuntimeException( $id->get_error_message() );
+		}
+		pll_set_post_language( $id, 'de' );
+		$group['de'] = $id;
+		pll_save_post_translations( $group );
+	}
+	ksort( $group );
+	foreach ( $group as $member ) {
+		$actual = pll_get_post_translations( $member );
+		ksort( $actual );
+		if ( $actual !== $group ) {
+			throw new RuntimeException( 'Fourth-language policy group is incomplete.' );
+		}
+	}
+	$pages = json_decode( file_get_contents( $out . '/fixture-pages.json' ), true, 512, JSON_THROW_ON_ERROR );
+	$pages['policies']['de'] = get_permalink( $group['de'] );
+	file_put_contents( $out . '/fixture-pages.json', wp_json_encode( $pages, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) );
+	echo wp_json_encode( $group ), "\n";
+	return;
+}
 update_option( 'slytranslate_new_post', '0' );
 update_option( 'slytranslate_translate_terms', '0' );
 $source_dir = $args[0];
@@ -19,8 +52,13 @@ foreach ( $manifest['snippets'] as &$entry ) {
 	$old = $snippets[ $entry['id'] ];
 	$snippet = new WPCode_Snippet( wp_slash( [ 'title' => $entry['title'], 'code' => $old['code_sanitized'], 'code_type' => $entry['code_type'],
 		'auto_insert' => 1, 'location' => $entry['location'], 'priority' => $entry['priority'], 'use_rules' => false, 'active' => true ] ) );
-	$id = (int) $snippet->save();
-	if ( $id < 1 ) {
+	wpcode()->execute->set_activation_code_slashed( true );
+	try {
+		$id = (int) $snippet->save();
+	} finally {
+		wpcode()->execute->set_activation_code_slashed( false );
+	}
+	if ( $id < 1 || ! ( new WPCode_Snippet( $id ) )->is_active() ) {
 		throw new RuntimeException( 'Fixture WPCode seed failed.' );
 	}
 	$entry['id'] = $id;
@@ -28,6 +66,8 @@ foreach ( $manifest['snippets'] as &$entry ) {
 }
 unset( $entry );
 $footer = $layouts[17746]['code_sanitized'];
+$header = $layouts[17393]['code_sanitized'];
+$primary_menus = [ 'zh' => 17546, 'en' => 17551, 'ja' => 28425 ];
 $articles = [];
 $policy_ids = [];
 foreach ( [ 'zh', 'en', 'ja', 'de' ] as $lang ) {
@@ -70,6 +110,12 @@ foreach ( [ 'zh', 'en', 'ja', 'de' ] as $lang ) {
 	$menu['id'] = $nav_id;
 	$menu['sha256'] = hash( 'sha256', get_post_field( 'post_content', $nav_id, 'raw' ) );
 	$footer = str_replace( '"ref":' . $old_menu_id . ',', '"ref":' . $nav_id . ',', $footer );
+	$primary = $layouts[ $primary_menus[ $lang ] ];
+	$primary_id = wp_insert_post( wp_slash( [ 'post_type' => 'wp_navigation', 'post_status' => 'publish', 'post_title' => 'P8 primary ' . $lang, 'post_content' => $primary['code_sanitized'] ] ), true );
+	if ( is_wp_error( $primary_id ) ) {
+		throw new RuntimeException( $primary_id->get_error_message() );
+	}
+	$header = str_replace( '"ref":' . $primary_menus[ $lang ], '"ref":' . $primary_id, $header );
 	unset( $entry, $menu );
 }
 pll_save_post_translations( $articles );
@@ -82,6 +128,12 @@ if ( is_wp_error( $part ) ) {
 }
 wp_set_object_terms( $part, 'twentytwentyfive', 'wp_theme' );
 wp_set_object_terms( $part, 'footer', 'wp_template_part_area' );
+$header_id = wp_insert_post( wp_slash( [ 'post_type' => 'wp_template_part', 'post_status' => 'publish', 'post_title' => 'Header', 'post_name' => 'header', 'post_content' => $header ] ), true );
+if ( is_wp_error( $header_id ) ) {
+	throw new RuntimeException( $header_id->get_error_message() );
+}
+wp_set_object_terms( $header_id, 'twentytwentyfive', 'wp_theme' );
+wp_set_object_terms( $header_id, 'header', 'wp_template_part_area' );
 wpcode()->cache->cache_all_loaded_snippets();
 file_put_contents( $out . '/fixture-manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
 file_put_contents( $out . '/fixture-pages.json', wp_json_encode( [ 'articles' => array_map( 'get_permalink', $articles ), 'policies' => array_map( 'get_permalink', $policy_ids ), 'footer' => $part ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) );

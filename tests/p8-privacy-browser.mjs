@@ -4,9 +4,12 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import crypto from 'node:crypto';
+import {fileURLToPath} from 'node:url';
 
 const [outDir, staticDir] = process.argv.slice(2).map(p => path.resolve(p));
 const longWithdrawal = process.argv.includes('--long-withdrawal');
+const policyOnly = process.argv.includes('--policy-only');
+const localRoot = policyOnly ? fileURLToPath(new URL('../tmp/p8-fixture', import.meta.url)) : null;
 const fixture = JSON.parse(fs.readFileSync(path.join(outDir, 'fixture-web.json')));
 const staticInfo = JSON.parse(fs.readFileSync(path.join(staticDir, 'static-js.json')));
 const assets = new Map();
@@ -63,6 +66,13 @@ async function snapshot() {
     trackingCommands:window.__p8?.trackingCommands||[],
     privacyButton:[...document.querySelectorAll('button[data-swq-privacy-revoke]')].map(b=>!b.hidden),
     footerChoices:document.querySelectorAll('footer .swq-privacy-choices a').length,
+    policyGuidance:document.querySelector('#privacy-choices + p a[href="/"]')?.href || null,
+    canonical:document.querySelector('link[rel=canonical]')?.href || null,
+    hreflang:[...document.querySelectorAll('link[hreflang]')].map(s=>s.hreflang).sort(),
+    navigation:!!document.querySelector('header')&&!!document.querySelector('footer')&&!!document.querySelector('main'),
+    consentState:window.__p8?.status,
+    consentMarker:document.cookie.split('; ').find(c=>c.startsWith('p8_saved_choice=')) || null,
+    consentScripts:[...document.scripts].filter(s=>/adsbygoogle|fundingchoicesmessages|googlefc|__tcfapi|googletagmanager|hm\.baidu\.com|swqPrivacyControllerInitialized/i.test(s.src+' '+s.textContent)).length,
     privacyClicks:window.__p8?.revocations||0,
     cookieOperations:window.__p8?.cookieOps||[],
     gaLoaded:[...document.scripts].filter(s=>s.src.includes('googletagmanager.com/gtag/js')).length,
@@ -105,6 +115,14 @@ try {
     let body,ctype;
     if(current&&resourceType==='Document'&&request.url===current.url){body=current.html;ctype='text/html; charset=utf-8';record.disposition='replayed-fixture';}
     else if(current&&assets.has(request.url)){const a=assets.get(request.url);body=a.body;ctype='application/javascript';record.disposition='replayed-'+a.name;}
+    else if(policyOnly&&u.hostname.endsWith('.swq-p0.test')&&/^\/(wp-content|wp-includes)\//.test(u.pathname)){
+      const types={'.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.woff2':'font/woff2'};
+      const file=path.resolve(localRoot,'.'+decodeURIComponent(u.pathname));
+      ctype=types[path.extname(file)];
+      if(ctype&&file.startsWith(localRoot+path.sep)&&fs.existsSync(file)&&fs.statSync(file).isFile()){
+        body=fs.readFileSync(file);record.disposition='replayed-local-static';
+      }
+    }
     if(current)current.requests.push(record);
     if(body)cdp('Fetch.fulfillRequest',{requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:ctype},{name:'Access-Control-Allow-Origin',value:'*'},{name:'Cache-Control',value:'no-store'}],body:body.toString('base64')}).catch(()=>{});
     else cdp('Fetch.failRequest',{requestId,errorReason:'BlockedByClient'}).catch(()=>{});
@@ -114,23 +132,30 @@ try {
   for(const lang of ['zh','en','ja'])for(const kind of ['home','post','policy'])for(const mobile of [false,true])cases.push({name:lang+'-'+kind,mobile});
   for(const lang of ['zh','en','ja','de'])cases.push({name:lang+'-embed',mobile:lang==='ja',embed:true});
   cases.push({name:'de-post',mobile:true});
-  // Prior denial in a new navigation to the same cached document must start with no measurement.
-  for(const lang of ['zh','en','ja'])cases.push({name:lang+'-policy',mobile:false,persisted:true});
+  // The same cached policy document must be excluded for every saved choice.
+  for(const lang of ['zh','en','ja']) {
+    cases.push({name:lang+'-home',mobile:false,persisted:true});
+    for(const saved of ['grant','denial','withdrawn'])cases.push({name:lang+'-policy',mobile:saved==='withdrawn',saved});
+  }
+  cases.push({name:'de-policy',mobile:false},{name:'de-policy',mobile:true,saved:'grant'});
   const hostMap={zh:'www.shuijingwanwq.com',en:'en.shuijingwanwq.com',ja:'ja.shuijingwanwq.com',de:'de.swq-p0.test'};
-  if (longWithdrawal) { cases.splice(0,cases.length,{name:'zh-policy',mobile:false,long:true},{name:'en-policy',mobile:true,baiduOnly:true}); }
+  if (longWithdrawal) { cases.splice(0,cases.length,{name:'zh-home',mobile:false,long:true},{name:'en-post',mobile:true,baiduOnly:true}); }
+  if (policyOnly) { for(let i=cases.length-1;i>=0;i--)if(!cases[i].name.endsWith('-policy'))cases.splice(i,1); }
   for(const item of cases){
     let script;
     const source=fixture[item.name];
     const uri=new URL(source.url);
     // True provider static code sees the corresponding HTTPS origin; the document is solely local fixture HTML.
-    const url='https://'+hostMap[item.name.slice(0,2)]+uri.pathname;
+    const url=policyOnly ? source.url : 'https://'+hostMap[item.name.slice(0,2)]+uri.pathname;
     const row={...item,url,phase:'initial',requests:[],snapshots:{},checks:[]};
     current=null;
     try{
       check(source.status===200,'fixture HTTP failed');
       await cdp('Page.navigate',{url:'about:blank'});await cdp('Network.clearBrowserCookies');await cdp('Storage.clearDataForOrigin',{origin:new URL(url).origin,storageTypes:'all'});
       await cdp('Emulation.setDeviceMetricsOverride',{width:item.mobile?390:1440,height:item.mobile?844:900,deviceScaleFactor:1,mobile:item.mobile});
-      const initial = item.persisted ? `;window.__p8.emit(2,{},'stored-denial',{eventStatus:'tcloaded'});` : '';
+      const initial = item.saved
+        ? `;window.__p8.emit(${item.saved==='grant'?1:2},${item.saved==='grant'?'{1:true,8:true}':'{}'},'stored-${item.saved}',{eventStatus:'tcloaded'});document.cookie='p8_saved_choice=${item.saved}; Path=/';`
+        : item.persisted ? `;window.__p8.emit(2,{},'stored-denial',{eventStatus:'tcloaded'});` : '';
       script=await cdp('Page.addScriptToEvaluateOnNewDocument',{source:mock+initial});
       current={...row,html:fs.readFileSync(path.join(outDir,item.name+'.html'))};
       await cdp('Page.navigate',{url});await sleep(600);
@@ -140,6 +165,26 @@ try {
       check(initialState.gaLoaded===0&&initialState.baiduLoaded===0&&initialState.collect.length===0&&initialState.cookies.length===0,'tracking before authorization');
       row.checks.push('no initial tag, cookie or collect');
       if(item.embed){check(!initialState.initialized&&initialState.adLoaders===0,'embed must be tracking and ad free');row.checks.push('embed without controller or ads');}
+      else if(item.name.endsWith('-policy')){
+        check(!initialState.initialized&&initialState.adLoaders===0&&initialState.consentScripts===0&&initialState.tcfListeners===0,'policy contains a consent-dependent script');
+        check(initialState.privacyButton.length===0&&initialState.navigation&&initialState.canonical&&initialState.hreflang.length===4,'policy navigation, SEO or inactive choice button');
+        check(initialState.policyGuidance===new URL('/',url).href,'policy guidance must link to its own language home');
+        if(!item.name.startsWith('de-'))check(initialState.footerChoices===1,'policy footer guidance entry missing');
+        if(item.saved)check(initialState.consentMarker==='p8_saved_choice='+item.saved,'saved choice fixture missing');
+        if(policyOnly){
+          const links=await evaluate(`(()=>{const toggle=document.querySelector('.tepll-pll-language-switcher-toggle');toggle.click();return {expanded:toggle.getAttribute('aria-expanded'),urls:[...document.querySelectorAll('.tepll-pll-language-switcher-dropdown a')].map(a=>a.href).sort(),footer:document.querySelector('footer .swq-privacy-choices a')?.href||null}})()`);
+          const expected=Object.entries(fixture).filter(([k])=>k.endsWith('-policy')&&k!==item.name).map(([,v])=>v.url).sort();
+          check(links.expanded==='true'&&JSON.stringify(links.urls)===JSON.stringify(expected),'actual language dropdown or translation URLs failed');
+          if(!item.name.startsWith('de-'))check(links.footer===source.url+'#privacy-choices','policy footer link does not reach local guidance');
+          row.checks.push('actual local language switcher opens with corresponding policy URLs');
+        }
+        await evaluate('window.__p8.ready()');await sleep(350);
+        row.snapshots.excluded=await snapshot();
+        check(row.snapshots.excluded.consentScripts===0&&row.snapshots.excluded.cookieOperations.length===0&&row.snapshots.excluded.cookies.length===0,'policy loaded statistics or touched their cookies');
+        check(row.snapshots.excluded.consentState===initialState.consentState&&row.snapshots.excluded.consentMarker===initialState.consentMarker,'policy changed saved consent');
+        check(!current.requests.some(r=>/googlesyndication|doubleclick|googletagmanager|google-analytics|analytics\.google\.com|fundingchoices|hm\.baidu\.com|hmcdn\.baidu\.com/i.test(r.host)),'policy issued a tracking, ad or CMP request');
+        row.checks.push('server output excludes all tracking, ad and CMP scripts','normal navigation, canonical, four hreflang links and actionable home guidance','no related network or statistic cookies; saved choice preserved');
+      }
       else if(item.persisted){check(initialState.initialized&&initialState.disabled[0]===true,'persisted denial must remain disabled');row.checks.push('fresh document with stored rejection remains blocked');}
       else{
         check(initialState.initialized&&initialState.adLoaders===1,'normal page controller or ad loader missing');
@@ -192,6 +237,7 @@ try {
     finally{if(script)await cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier:script.identifier});}
     results.push(row);save();console.log(item.name,item.mobile?'mobile':'desktop',item.embed?'embed':item.persisted?'stored refusal':'interactive',row.error||'PASS '+row.checks.length);
   }
+  if(!policyOnly){
   // An actual NOT_APPLICABLE scenario uses the same shared controller and the identical cached home HTML.
   const name='zh-home',source=fixture[name],url='https://www.shuijingwanwq.com/';
   await cdp('Page.navigate',{url:'about:blank'});await cdp('Network.clearBrowserCookies');await cdp('Storage.clearDataForOrigin',{origin:new URL(url).origin,storageTypes:'all'});
@@ -199,5 +245,6 @@ try {
   const regional={name,mobile:false,regional:true,url,phase:'initial',requests:[],snapshots:{},checks:[]};current={...regional,html:fs.readFileSync(path.join(outDir,name+'.html'))};
   try{await cdp('Page.navigate',{url});await sleep(600);regional.snapshots.beforeReady=await snapshot();check(regional.snapshots.beforeReady.gaLoaded===0,'regional default before CMP readiness');current.phase='regional-ready';await evaluate('window.__p8.ready()');await sleep(1500);regional.snapshots.ready=await snapshot();check(regional.snapshots.ready.gaLoaded===1&&regional.snapshots.ready.baiduLoaded===0&&regional.snapshots.ready.commands.some(c=>c[0]==='consent'&&c[1]==='default'&&c[2]==='granted')&&!regional.snapshots.ready.commands.some(c=>c[0]==='consent'&&c[1]==='update'),'non-applicable regional policy failed');regional.checks.push('regional GA-only default without fabricated user update');}catch(e){regional.error=String(e)}
   regional.requests=current.requests;results.push(regional);save();await cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier:pre.identifier});console.log('regional',regional.error||'PASS');
+  }
   if(results.some(r=>r.error))process.exitCode=1;
 } finally {if(ws)ws.close();chrome.kill();}

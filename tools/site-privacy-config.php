@@ -40,7 +40,7 @@ function swq_privacy_post_snapshot( int $id ): array {
 }
 
 function swq_privacy_snapshot( array $manifest ): array {
-	$snapshot = [];
+	$snapshot = [ 'privacy_page_id' => (int) get_option( 'wp_page_for_privacy_policy' ) ];
 	foreach ( $manifest['snippets'] as $role => $entry ) {
 		$id = $entry['id'];
 		$snippet = new WPCode_Snippet( $id );
@@ -58,6 +58,7 @@ function swq_privacy_snapshot( array $manifest ): array {
 }
 
 function swq_privacy_check_baseline( array $manifest, array $snapshot ): void {
+	swq_privacy_require( $snapshot['privacy_page_id'] === $manifest['policies']['zh']['id'], 'Configured privacy policy page differs.' );
 	foreach ( $manifest['snippets'] as $role => $entry ) {
 		$current = $snapshot['snippets'][ $role ];
 		$cfg = $current['config'];
@@ -97,9 +98,17 @@ function swq_privacy_menu_candidate( string $original, array $policy, array $men
 
 function swq_privacy_candidate( array $manifest, array $before, string $asset_dir ): array {
 	$candidate = [ 'controller' => file_get_contents( $asset_dir . '/analytics-consent.html' ) ];
+	$loader_ids = [];
+	foreach ( [ 'controller', 'duplicate', 'advertising' ] as $role ) {
+		$loader_ids[] = $manifest['snippets'][ $role ]['id'];
+	}
+	$exclusion = file_get_contents( $asset_dir . '/script-exclusion.php' );
+	swq_privacy_require( str_starts_with( $exclusion, "<?php\n" ) && ! str_contains( $before['snippets']['shared']['config']['code'], '$swq_privacy_snippet_ids' ), 'Unexpected script exclusion source.' );
+	$candidate['shared'] = $before['snippets']['shared']['config']['code'] . "\n\n" . '$swq_privacy_snippet_ids = ' . var_export( $loader_ids, true ) . ";\n" . substr( $exclusion, 6 );
 	foreach ( $manifest['policies'] as $lang => $entry ) {
 		$candidate['policies'][ $lang ] = file_get_contents( $asset_dir . '/' . $entry['file'] );
-		swq_privacy_require( str_contains( $candidate['policies'][ $lang ], 'data-swq-privacy-revoke hidden' ) && str_contains( $candidate['policies'][ $lang ], 'id="privacy-choices"' ), 'Missing policy privacy control.' );
+		swq_privacy_require( str_contains( $candidate['policies'][ $lang ], 'href="/"' ) && str_contains( $candidate['policies'][ $lang ], 'id="privacy-choices"' ) &&
+			! str_contains( $candidate['policies'][ $lang ], 'data-swq-privacy-revoke' ), 'Invalid policy privacy choices guidance.' );
 		$candidate['menus'][ $lang ] = swq_privacy_menu_candidate( $before['menus'][ $lang ]['post']['post_content'], $entry, $manifest['menus'][ $lang ] );
 	}
 	return $candidate;
@@ -115,7 +124,14 @@ function swq_privacy_save_snippet( int $id, string $title, string $code, bool $a
 	$snippet->title = wp_slash( $title );
 	$snippet->code = wp_slash( $code );
 	$snippet->active = $active;
-	swq_privacy_require( (int) $snippet->save() === $id, 'WPCode save failed: ' . $id );
+	// Match WPCode's native admin save context for activation of slashed PHP source.
+	wpcode()->execute->set_activation_code_slashed( true );
+	try {
+		$saved = (int) $snippet->save();
+	} finally {
+		wpcode()->execute->set_activation_code_slashed( false );
+	}
+	swq_privacy_require( $saved === $id, 'WPCode save failed: ' . $id );
 	$actual = new WPCode_Snippet( $id );
 	swq_privacy_require( $actual->get_code() === $code && $actual->get_title() === $title && $actual->is_active() === $active, 'WPCode save verification failed: ' . $id );
 }
@@ -127,15 +143,15 @@ function swq_privacy_config_without_code( array $cfg ): array {
 
 function swq_privacy_verify( array $manifest, array $before, array $candidate, bool $restored ): array {
 	$after = swq_privacy_snapshot( $manifest );
+	swq_privacy_require( $after['privacy_page_id'] === $before['privacy_page_id'], 'Configured privacy policy page changed.' );
 	$ids = array_column( $manifest['policies'], 'id' );
 	$group = array_combine( array_keys( $manifest['policies'] ), $ids );
 	ksort( $group );
 	foreach ( $manifest['snippets'] as $role => $entry ) {
 		$a = $after['snippets'][ $role ];
 		$b = $before['snippets'][ $role ];
-		$changed = ! $restored && $role === 'controller';
-		$code = $changed ? $candidate['controller'] : $b['config']['code'];
-		$title = $changed ? $entry['new_title'] : $b['config']['title'];
+		$code = ! $restored && isset( $candidate[ $role ] ) ? $candidate[ $role ] : $b['config']['code'];
+		$title = ! $restored && $role === 'controller' ? $entry['new_title'] : $b['config']['title'];
 		swq_privacy_require( $a['config']['code'] === $code && $a['config']['title'] === $title &&
 			$a['active'] === ( $restored || $role !== 'duplicate' ) &&
 			swq_privacy_config_without_code( $a['config'] ) === swq_privacy_config_without_code( $b['config'] ), 'Snippet verification failed: ' . $role );
@@ -175,9 +191,11 @@ swq_privacy_require( $candidate === $backup['candidate'], 'Candidate changed aft
 $current = swq_privacy_snapshot( $manifest );
 $controller = $manifest['snippets']['controller'];
 $duplicate = $manifest['snippets']['duplicate'];
+$shared = $manifest['snippets']['shared'];
 if ( $mode === 'apply' ) {
 	swq_privacy_check_baseline( $manifest, $current );
 	swq_privacy_require( $current === $before, 'Objects changed since backup.' );
+	swq_privacy_save_snippet( $shared['id'], $shared['title'], $candidate['shared'], true );
 	// Inactivate the old independent loader first, so no request can run both implementations.
 	swq_privacy_save_snippet( $duplicate['id'], $duplicate['title'], $before['snippets']['duplicate']['config']['code'], false );
 	swq_privacy_save_snippet( $controller['id'], $controller['new_title'], $candidate['controller'], true );
@@ -190,6 +208,7 @@ if ( $mode === 'apply' ) {
 	pll_save_post_translations( $group );
 } else {
 	// Only restore objects still at their reviewed old or candidate content, including a partial apply.
+	swq_privacy_require( $current['privacy_page_id'] === $before['privacy_page_id'], 'Configured privacy policy page changed outside P8.' );
 	foreach ( $manifest['policies'] as $lang => $entry ) {
 		foreach ( [ 'post_type', 'post_status', 'post_title', 'post_name', 'post_date', 'post_date_gmt' ] as $field ) {
 			swq_privacy_require( $current['policies'][ $lang ]['post'][ $field ] === $before['policies'][ $lang ]['post'][ $field ] &&
@@ -203,13 +222,15 @@ if ( $mode === 'apply' ) {
 		}
 	}
 	swq_privacy_require( in_array( $current['snippets']['controller']['config']['code'], [ $before['snippets']['controller']['config']['code'], $candidate['controller'] ], true ) &&
+		in_array( $current['snippets']['shared']['config']['code'], [ $before['snippets']['shared']['config']['code'], $candidate['shared'] ], true ) &&
 		$current['snippets']['duplicate']['config']['code'] === $before['snippets']['duplicate']['config']['code'] &&
 		$current['snippets']['advertising'] === $before['snippets']['advertising'], 'Snippet changed outside P8.' );
-	foreach ( [ 'controller', 'duplicate' ] as $role ) {
+	foreach ( [ 'controller', 'duplicate', 'shared' ] as $role ) {
 		swq_privacy_require( swq_privacy_config_without_code( $current['snippets'][ $role ]['config'] ) === swq_privacy_config_without_code( $before['snippets'][ $role ]['config'] ), 'Snippet configuration changed outside P8.' );
 	}
 	swq_privacy_require( in_array( $current['snippets']['controller']['config']['title'], [ $controller['title'], $controller['new_title'] ], true ) &&
-		$current['snippets']['duplicate']['config']['title'] === $duplicate['title'], 'Snippet title changed outside P8.' );
+		$current['snippets']['duplicate']['config']['title'] === $duplicate['title'] &&
+		$current['snippets']['shared']['config']['title'] === $shared['title'], 'Snippet title changed outside P8.' );
 	foreach ( $manifest['policies'] as $lang => $entry ) {
 		swq_privacy_save_content( $entry['id'], $before['policies'][ $lang ]['post']['post_content'] );
 		swq_privacy_save_content( $manifest['menus'][ $lang ]['id'], $before['menus'][ $lang ]['post']['post_content'] );
@@ -219,6 +240,7 @@ if ( $mode === 'apply' ) {
 	}
 	swq_privacy_save_snippet( $controller['id'], $controller['title'], $before['snippets']['controller']['config']['code'], true );
 	swq_privacy_save_snippet( $duplicate['id'], $duplicate['title'], $before['snippets']['duplicate']['config']['code'], true );
+	swq_privacy_save_snippet( $shared['id'], $shared['title'], $before['snippets']['shared']['config']['code'], true );
 }
 $after = swq_privacy_verify( $manifest, $before, $candidate, $mode === 'restore' );
-echo wp_json_encode( [ 'mode' => $mode, 'controller_sha256' => hash( 'sha256', $after['snippets']['controller']['config']['code'] ), 'duplicate_active' => $after['snippets']['duplicate']['active'], 'policies' => array_map( static fn( $p ) => [ 'id' => $p['post']['ID'], 'url' => $p['url'], 'group' => $p['translations'], 'translation_term_ids' => $p['translation_term_ids'] ], $after['policies'] ) ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT ), "\n";
+echo wp_json_encode( [ 'mode' => $mode, 'controller_sha256' => hash( 'sha256', $after['snippets']['controller']['config']['code'] ), 'shared_sha256' => hash( 'sha256', $after['snippets']['shared']['config']['code'] ), 'duplicate_active' => $after['snippets']['duplicate']['active'], 'policies' => array_map( static fn( $p ) => [ 'id' => $p['post']['ID'], 'url' => $p['url'], 'group' => $p['translations'], 'translation_term_ids' => $p['translation_term_ids'] ], $after['policies'] ) ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT ), "\n";

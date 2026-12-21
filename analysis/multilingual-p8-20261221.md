@@ -15,7 +15,7 @@
 - 17917 保留 HTML/header/priority10、auto-insert 及原条件规则，名称改为 GA4 与百度统计隐私同意控制；17860 保留原代码、类型和条件，正式上线时停用其独立运行；18205 原 AdSense 完整保持。
 - GA4 初始 analytics_storage denied 且 ga-disable，等待官方 CMP readiness、TCF 已完成选择和真实 analytics update 一致时仅初始化一次。真实非适用且无先前适用选择、无强制消息、无冲突 update 时采用批准的地区默认策略，通过 default 而非伪造用户 update。未知、未配置、失败、未完成选择保持暂停。原 Go 显式 `allow_google_signals=false`、`allow_ad_personalization_signals=false` 保留。
 - 百度独立检查完成选择及 Publisher 1/8 双 true，使用实际 `_setAutoTracking`。初次未授权无 hm.js；撤回、失败和过时回调暂停；重复有效选择不产生无必要的停止/启用切换。两 provider 仅装载一次，撤回界面打开时立即暂停，旧 tcloaded 决策不能重新启用。普通 WordPress 文档导航重新评估状态，不维护 Go SPA 专用路由。
-- 三语政策候选 `site-privacy/policies/{zh,en,ja}.html` 使用现代 Gutenberg 核心段落、标题以及原生 HTML 隐私选择按钮；实际 ID 8034/20110/28423、现有标题、URL、语言身份、历史 zh/ja 翻译组保留，英文归入同组。页脚导航保持原菜单，只新增必要链接及统一选择入口。真实邮箱使用网站已公开的 `shuijingwanwq@gmail.com`。实际站内 PVC 读取显示 1 小时重复计数周期、REST 计数及 Cookie 存储；如实披露，现有站内计数逻辑维持。GA4 相同属性此前 2026-12-20 核对详细事件 2 月、用户 14 月、重置开启；百度报告此前默认 1 年，个人信息处理按实际政策。公开三语候选列明历史核对日期，部署前核实外部配置一致。源站日志每日轮转、五份归档来自 P8 实盘证据。政策不声称通过法律合规验收，不增加虚构的联系表单、评论提交或第三方处理。
+- 三语政策候选 `site-privacy/policies/{zh,en,ja}.html` 使用现代 Gutenberg 核心段落与标题。初版使用原生 HTML 隐私选择按钮，正式部署候选已调整为返回当前语言首页并使用页脚隐私选择入口（见末尾定向收尾）；实际 ID 8034/20110/28423、现有标题、URL、语言身份、历史 zh/ja 翻译组保留，英文归入同组。页脚导航保持原菜单，只新增必要链接及统一选择入口。维护者已正式确认运营者王世强及对应语言名称和联系邮箱 `admin@shuijingwanwq.com`，三份正式部署候选的显示文本及 mailto 已统一。实际站内 PVC 读取显示 1 小时重复计数周期、REST 计数及 Cookie 存储；如实披露，现有站内计数逻辑维持。GA4 相同属性此前 2026-12-20 核对详细事件 2 月、用户 14 月、重置开启；百度报告此前默认 1 年，个人信息处理按实际政策。公开三语候选列明历史核对日期，部署前核实外部配置一致。源站日志每日轮转、五份归档来自 P8 实盘证据。政策不声称通过法律合规验收，不增加虚构的联系表单、评论提交或第三方处理。
 - `tools/site-privacy-config.php` 和 `site-privacy/production-manifest.json` 为拟生产配置操作。通过 native WPCode/WordPress/Polylang API 精确验证原状态、私有备份、应用、断点保护和恢复；原组 term ID 保留验证。配置变更并无 MU plugin / 正式 pipeline 文件部署。生产状态不得由本地 seed 脚本修改。
 
 ## 3. 隔离验收结果
@@ -37,3 +37,15 @@ Google AdSense 与 Go 共用 publisher、GA4 measurement、百度站点 ID。202
 唯一下一步：维护者审阅确认三语政策、核实或提供上述外部控制台现有状态，并对正式部署检查点明确授权。部署时保护原历史任务当前安全间隙、备份 WPCode、三政策页及翻译关系、三导航原记录，检查本地候选和现场 SHA，使用 native CLI operator 完成；仅刷新受影响的公开 HTML 缓存/CDN，保留 JSON/XML/媒体等无关路径，保证三语真实 CMP 覆盖、实际同意信号与撤回、广告和统计不重复、全部翻译/任务数据完整。严格依据 AGENTS.md 独立生产授权。当前生产配置、数据库、外部账户和 Go 项目均未修改，也未推送远程 Git。
 
 完整原始证据及部署候选 SHA 与最终 checkpoint 在 `tmp/p8-repair-audit/`。最终部署检查点单独记录实际本地 Git commit、绝对候选路径、生产暂存及目标对象、精确菜单候选和备份恢复说明。
+
+## 2026-12-21 隐私政策页面脚本排除定向收尾
+
+Google 的 [隐私政策披露网页说明](https://support.google.com/adsense/answer/10961370) 要求披露页排除需同意的脚本，包括广告标签及 Funding Choices 同意消息标签。生产只读复核确认 WordPress 的政策页配置为 8034，中文与日语现存 Polylang 关联，英文仍为独立成员，原十个 WPCode/政策/导航对象 SHA 与部署基线匹配。所有已发布文章及页面评论、ping 状态关闭；保留 40 条普通评论、307 条 pingback、1 条 trackback 和 1 条站内 note。
+
+在现有公共 WPCode PHP 19367 追加 `site-privacy/script-exclusion.php`。WPCode 2.4.3 的原生 `wpcode_snippet_output` 过滤器在 header 片段实际输出前执行；仅匹配清单中的统计和广告装载片段 17917、17860、18205。通过 WordPress `wp_page_for_privacy_policy` 选项和完整 Polylang 翻译关系识别当前页面，自动覆盖新增语言关联成员。原 19367 源码及有效状态、执行位置、优先级、条件均保留。原广告片段代码完全相同，普通页面控制器 SHA 仍为 `15c3c464f4c958b7cff3b4e7b863f915010caaaba150ea9e76f0e26499990c4c`。原审计未发现第四个需要同意的实际第三方脚本加载入口。
+
+三语政策定向替换隐私选择说明并删除不再有效的政策页按钮，以相同语言的首页链接引导用户在普通页面使用 CMP。既有广告披露、联系邮箱、历史评论与其他公开文字完整保留，真实区块解析各 25 个有效区块变为 24 个，各有 23 个有效区块完全一致。原页脚政策与选择入口仍由现有菜单配置生成。Google 后台维持维护者确认的统一英文政策 URL。控制台域名/语言覆盖、实际广告伙伴与百度日语域覆盖、共享设置变化仍待核实，本轮未读取或修改认证控制台。
+
+定向验收复用真实 WordPress、Polylang、WPCode、TMS、Yoast、W3TC、Redis 及本地浏览器。生产实际页眉页脚代码用于隔离模板，第四政策成员通过 Polylang API 新建后自动继承规则；16 个真实页面两次 HTTP200 且相同 HTML，政策页四组 canonical、hreflang、Sitemap、语言下拉菜单正确。政策和首页八个不同授权 Cookie 缓存组一致，无选择内容反射。专门政策浏览器 17 场景 85 检查通过，真实供应商网络请求全部在隔离回放阻断。原控制器单测 10/10。实际备份、应用、恢复、再应用及四语扩展后本地历史计划、cursor、job、自动任务和 Cron SHA/值保持。普通页面及较长撤回的最终运行证据见部署检查点及 `tmp/p8-policy-exclusion-audit/full-layout/`。
+
+本轮仅本地候选及只读生产核实，P8 新增付费请求为 0，P6 原计划独立保留。需要维护者完成最小外部控制台确认并按 AGENTS.md 独立授权最新部署检查点。完整生产范围包括原 P8 三页、三导航及四个 WPCode 对象，拟通过私有时间戳目录进行逐对象备份与原生 API 定向恢复，保护部署期间新产生的历史翻译记录。实际生产策略须在部署后完成 Origin/CDN 及真实消息配置验收。
