@@ -161,6 +161,7 @@ p9_dispatch_notice( $id );
 p9_check( count( $messages ) === 1 && 'accepted' === get_option( P9_PREFIX . $id )['status'], 'one transport acceptance recorded' );
 $mail_body = $messages[0]['message'];
 p9_check( $messages[0]['to'] === 'admin@shuijingwanwq.com' && str_contains( $mail_body, get_permalink( $history[1] ) ) && str_contains( $mail_body, 'post=' . $history[1] . '&action=edit' ) && str_contains( $mail_body, get_the_title( $history[1] ) ) && str_contains( $mail_body, '北京时间' ) && str_contains( $mail_body, '已完成：1' ) && str_contains( $mail_body, '剩余：1' ) && str_contains( $mail_body, 'swq_openai_url_drift' ) && ! str_contains( $mail_body, 'offline-fixture-placeholder' ) && ! str_contains( $mail_body, '<slytranslate-output>' ), 'email contains required actual identifiers and safe explanation' );
+p9_check( ! str_contains( $mail_body, '人工修改：' ) && str_contains( $mail_body, '已确认存在模型输出完整性问题' ), 'real model URL parameter drift does not falsely request a source edit' );
 for ( $i = 0; $i < 3; ++$i ) { SWQ_Multilingual_Relations::history_tick( 'ja' ); p9_dispatch_notice( $id ); }
 p9_check( count( $messages ) === 1 && count( p9_notices() ) === 1 && $before_send === get_option( 'swq_ml_history_run_ja' ) && $n === count( $requests ), 'persistent block and repeated delivery do not resend or affect plan/API' );
 
@@ -190,7 +191,7 @@ $history = [ $de_source ]; p9_start( 'de' ); $run = p9_worker( 'de' );
 p9_check( 'blocked' === $run['status'] && p9_notices() === $previous, 'no recipient configured means no mail event or change to blocked behavior' );
 // Simulate a pre-P9 blocked run and native receipt without stored error code.
 $old = get_option( 'swq_ml_history_run_de' ); unset( $old['error']['event_id'] ); update_option( 'swq_ml_history_run_de', $old, false );
-$job_key = 'slytranslate_queue_job_' . $old['job_id']; $job = get_option( $job_key ); unset( $job['results'][0]['error_code'] ); update_option( $job_key, $job, false );
+$job_key = 'slytranslate_queue_job_' . $old['job_id']; $job = get_option( $job_key ); unset( $job['results'][0]['error_code'], $job['results'][0]['history_diagnosis'] ); update_option( $job_key, $job, false );
 update_option( P9_EMAIL, 'admin@shuijingwanwq.com', false ); SWQ_Multilingual_Relations::history_tick( 'de' );
 $de = p9_new_notice( $previous ); $de_notice = get_option( P9_PREFIX . $de );
 p9_check( 'de' === $de_notice['target'] && $de_notice['source_id'] === $de_source && 'swq_openai_url_drift' === $de_notice['native_code'], 'fourth language existing blocked run and exact legacy URL diagnostic recognized' );
@@ -211,5 +212,38 @@ p9_check( count( $messages ) === $n + 1 && 'accepted' === get_option( P9_PREFIX 
 // invoking mail, then leave its durable claim for the new process.
 $previous = p9_notices(); $old['error']['event_id'] = wp_generate_uuid4(); update_option( 'swq_ml_history_run_de', $old, false ); SWQ_Multilingual_Relations::history_tick( 'de' );
 $interrupted = p9_new_notice( $previous ); $claim = get_option( P9_PREFIX . $interrupted ); $claim['status'] = 'sending'; $claim['attempts'] = 1; update_option( P9_PREFIX . $interrupted, $claim, false );
-update_option( 'swq_p9_restart_fixture', [ 'terminal' => [ $id => 'accepted', $retry => 'exhausted', $de => 'accepted' ], 'pending' => $pending, 'interrupted' => $interrupted ], false );
+
+// Exercise the new diagnostic at the actual native failure and through the
+// existing independent delivery hook, for both Japanese and a fourth language.
+$body = str_replace( 'tag=affiliate', 'tag=stable', $body ) . "\n<!-- wp:paragraph --><p>查看文档https://example.test/boundary</p><!-- /wp:paragraph -->";
+$mode = 'url-boundary';
+foreach ( [ 'ja', 'de' ] as $language ) {
+	$diagnostic_source = source_post( 'p9-diagnostic-' . $language );
+	wp_set_object_terms( $diagnostic_source, [], 'series' );
+	wp_update_post( [ 'ID' => $diagnostic_source, 'post_status' => 'publish' ] );
+	$history = [ $diagnostic_source ];
+	$original_body = get_post_field( 'post_content', $diagnostic_source, 'raw' );
+	$previous = p9_notices();
+	p9_start( $language ); $run = p9_worker( $language );
+	$diagnostic_id = p9_new_notice( $previous );
+	$notice = get_option( P9_PREFIX . $diagnostic_id );
+	$job = get_option( 'slytranslate_queue_job_' . $run['job_id'] );
+	$diagnosis = $job['results'][0]['history_diagnosis'] ?? [];
+	$receipt = get_option( $diagnosis['receipt'] ?? 'missing-p9-receipt' );
+	$receipt_body = json_decode( $receipt['response']['body'] ?? '', true );
+	p9_check( 'received' === ( $receipt['status'] ?? '' ) && $receipt['post_id'] === $diagnostic_source && $receipt['target'] === $language && hash( 'sha256', trim( $receipt_body['choices'][0]['message']['content'] ?? '' ) ) === $diagnosis['response_sha256'], 'diagnostic binds exact saved body response and source/target ' . $language );
+	p9_check( 'blocked' === $run['status'] && 0 === $run['cursor'] && ! pll_get_post( $diagnostic_source, $language ) && $original_body === get_post_field( 'post_content', $diagnostic_source, 'raw' ), 'diagnostic leaves native strict failure and source unchanged ' . $language );
+	p9_check( ! empty( $notice['diagnosis_lines'] ) && $notice['diagnosis_lines'] === $diagnosis['lines'] && hash( 'sha256', $original_body ) === $diagnosis['body_sha256'] && $language === $diagnosis['target'], 'actual validated diagnostic persists in native result and notification ' . $language );
+	$before = count( $requests ); $count = count( $messages );
+	if ( 'de' === $language ) {
+		// A saved source change between scheduling and delivery makes advice stale.
+		wp_update_post( [ 'ID' => $diagnostic_source, 'post_content' => wp_slash( str_replace( 'https://example.test/boundary', '<code>https://example.test/boundary</code>', $original_body ) ) ] );
+	}
+	p9_dispatch_notice( $diagnostic_id ); p9_dispatch_notice( $diagnostic_id );
+	$mail = $messages[$count]['message'];
+	p9_check( count( $messages ) === $count + 1 && count( $requests ) === $before, 'diagnostic delivery deduplicates without model requests ' . $language );
+	p9_check( 'ja' === $language ? str_contains( $mail, '<code>https://example.test/boundary</code>' ) && str_contains( $mail, '离线验证：' ) && str_contains( $mail, 'Gutenberg 第' ) : ! str_contains( $mail, '人工修改：' ) && str_contains( $mail, '诊断已过期' ), 'actual email verified advice or stale-source suppression ' . $language );
+	$terminal_diagnostics[$diagnostic_id] = 'accepted';
+}
+update_option( 'swq_p9_restart_fixture', [ 'terminal' => [ $id => 'accepted', $retry => 'exhausted', $de => 'accepted' ] + $terminal_diagnostics, 'pending' => $pending, 'interrupted' => $interrupted ], false );
 echo "PASS P9 notification native integration; restart evidence saved; zero real API or mail\n";

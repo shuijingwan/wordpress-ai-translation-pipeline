@@ -116,6 +116,9 @@ add_filter( 'pre_http_request', static function ( $pre, $args, $url ) use ( &$re
 		if ( 'bad-body' === $mode && str_contains( $source, 'SWQTRANSLATIONTAILGUARDEND' ) ) {
 			$output = str_replace( 'tag=affiliate', 'tag=wrong', $output );
 		}
+		if ( 'url-boundary' === $mode && str_contains( $source, 'SWQTRANSLATIONTAILGUARDEND' ) ) {
+			$output = str_replace( 'https://example.test/boundary', ' https://example.test/boundary', $output );
+		}
 		$body = [ 'id' => 'fixture-completion', 'object' => 'chat.completion', 'created' => time(), 'model' => $model,
 			'choices' => [ [ 'index' => 0, 'message' => [ 'role' => 'assistant', 'content' => '<slytranslate-output>' . $output . '</slytranslate-output>' ], 'finish_reason' => 'length' === $mode ? 'length' : 'stop' ] ],
 			'usage' => [ 'prompt_tokens' => 120, 'prompt_tokens_details' => [ 'cached_tokens' => 20, 'cache_write_tokens' => 10 ], 'completion_tokens' => 80, 'completion_tokens_details' => [ 'reasoning_tokens' => 50 ], 'total_tokens' => 200 ] ];

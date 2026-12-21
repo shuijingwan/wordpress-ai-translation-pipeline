@@ -895,6 +895,7 @@ final class SWQ_Multilingual_Relations {
 		$code = (string) ( $run['error']['code'] ?? 'history_unknown' );
 		$native = '';
 		$detail = '';
+		$diagnosis = [];
 		$explanations = [
 			'swq_openai_url_drift' => '原文 URL 或查询参数的完整性校验失败。',
 			'swq_openai_markup_drift' => '原文 HTML 或短代码结构校验失败。',
@@ -927,12 +928,15 @@ final class SWQ_Multilingual_Relations {
 				} elseif ( 'swq_field_translation_failed' === $native && preg_match( '/\breason=([a-z0-9_]{1,100})\./D', $result['error'] ?? '', $match ) ) {
 					$detail = ' 校验原因代码：' . $match[1] . '。';
 				}
+				if ( 'swq_openai_url_drift' === $native ) {
+					$diagnosis = $result['history_diagnosis'] ?? [];
+				}
 				break;
 			}
 		}
 		$native = preg_match( '/\A[a-zA-Z0-9_.-]{1,100}\z/', $native ) ? $native : '';
 		$code = preg_match( '/\A[a-zA-Z0-9_.-]{1,100}\z/', $code ) ? $code : 'history_unknown';
-		return [ $code, $native, ( $explanations[ $native ?: $code ] ?? '请查看原生任务及翻译日志中的实际诊断信息。' ) . $detail ];
+		return [ $code, $native, ( $explanations[ $native ?: $code ] ?? '请查看原生任务及翻译日志中的实际诊断信息。' ) . $detail, $diagnosis ];
 	}
 
 	private static function history_notice_schedule( string $id, int $when ): void {
@@ -952,7 +956,7 @@ final class SWQ_Multilingual_Relations {
 			if ( ! $notice ) {
 				$source_id = (int) ( $run['error']['source_id'] ?? 0 );
 				$source = $source_id ? get_post( $source_id ) : null;
-				[ $code, $native, $explanation ] = self::history_notice_diagnostic( $run );
+				[ $code, $native, $explanation, $diagnosis ] = self::history_notice_diagnostic( $run );
 				$time = strtotime( $run['error']['time'] ?? '' );
 				$notice = [
 					'target' => $run['target'], 'source_id' => $source_id,
@@ -963,6 +967,12 @@ final class SWQ_Multilingual_Relations {
 					'code' => $code, 'native_code' => $native, 'explanation' => $explanation,
 					'status' => 'pending', 'attempts' => 0, 'next_at' => time(),
 				];
+				if ( $source instanceof WP_Post && ( $run['source_hash'] ?? '' ) === self::history_source_identity( $source )
+					&& ( $diagnosis['body_sha256'] ?? '' ) === hash( 'sha256', $source->post_content )
+					&& ( $diagnosis['target'] ?? '' ) === $run['target'] && ! empty( $diagnosis['lines'] ) ) {
+					$notice['diagnosis_lines'] = $diagnosis['lines'];
+					$notice['diagnosis_source_hash'] = $run['source_hash'];
+				}
 				if ( ! self::put_option( $key, $notice ) ) { return; }
 			}
 			if ( in_array( $notice['status'], [ 'pending', 'sending' ], true ) ) { self::history_notice_schedule( $id, $notice['next_at'] ); }
@@ -1079,6 +1089,16 @@ final class SWQ_Multilingual_Relations {
 				'底层错误：' . ( $notice['native_code'] ?: ( 'history_native_item_failed' === $notice['code'] ? '原生回执未保存错误代码' : $notice['code'] ) ),
 				'说明：' . $notice['explanation'], '通知事件：' . $id,
 			] );
+			if ( ! empty( $notice['diagnosis_lines'] ) ) {
+				$source = get_post( $notice['source_id'] );
+				if ( $source instanceof WP_Post && $notice['diagnosis_source_hash'] === self::history_source_identity( $source ) ) {
+					$body .= "\n\n" . implode( "\n", $notice['diagnosis_lines'] );
+				} else {
+					$body .= "\n\n原文身份已变化，阻断时的诊断已过期。请核实最新原文及正式恢复条件。";
+				}
+			} else {
+				$body .= "\n\n现有证据不足以确定当前原文需要修改。请先核实原生任务、源文身份及已有回执。";
+			}
 			$deliver = $deliver ?? [ self::class, 'history_notice_smtp_send' ];
 			try {
 				$result = $deliver( $to, '[博客历史翻译阻断] ' . $notice['target'] . ' / ID ' . $notice['source_id'], $body );
