@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.21.1
+ * Version: 2026.12.21.2
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -695,6 +695,10 @@ final class SWQ_AI_Translation_Pipeline {
 			'status' => $status, 'error' => $error ? $result->get_error_message() : null,
 			'edit_link' => $id ? (string) get_edit_post_link( $id, 'raw' ) : '',
 		];
+		if ( $error && ! empty( $summary['options']['history_plan'] ) ) {
+			// Preserve the actual WP_Error code before the native result loses it.
+			$summary['results'][ array_key_last( $summary['results'] ) ]['error_code'] = (string) $result->get_error_code();
+		}
 		if ( $id && self::$history_receipts ) {
 			$last = array_key_last( $summary['results'] );
 			$summary['results'][$last]['body_sha256'] = hash( 'sha256', (string) get_post_field( 'post_content', $id, 'raw' ) );

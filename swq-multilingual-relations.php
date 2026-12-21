@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.21.2
+ * Version: 2026.12.21.3
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -13,6 +13,10 @@ final class SWQ_Multilingual_Relations {
 	private const ALIASES = 'swq_ml_tag_aliases';
 	private static bool $locked = false;
 	private const SERIES_SOURCE_ORDER = '_swq_ml_series_source_order';
+	private const HISTORY_NOTICE_HOOK = 'swq_ml_history_block_notice';
+	private const HISTORY_NOTICE_PREFIX = 'swq_ml_history_notice_event_';
+	private const HISTORY_NOTICE_EMAIL = 'swq_ml_history_notice_email';
+	private const HISTORY_NOTICE_ATTEMPTS = 3;
 	private static array $series_orders = [];
 	private static bool $ordering_series = false;
 	private static array $first_publication_tags = [];
@@ -875,9 +879,161 @@ final class SWQ_Multilingual_Relations {
 
 	private static function history_block( string $key, array $run, string $code ): WP_Error {
 		$run['status'] = 'blocked';
-		$run['error'] = [ 'code' => $code, 'source_id' => $run['ids'][ $run['cursor'] ] ?? null, 'time' => gmdate( 'c' ) ];
-		self::put_option( $key, $run );
+		$run['error'] = [ 'code' => $code, 'source_id' => $run['ids'][ $run['cursor'] ] ?? null, 'time' => gmdate( 'c' ), 'event_id' => wp_generate_uuid4() ];
+		if ( self::put_option( $key, $run ) ) { self::history_notice_ensure( $run ); }
 		return new WP_Error( $code, 'History run stopped at its current source; inspect the durable native job and request receipts.' );
+	}
+
+	/** The native error message may contain model output or transport details. Only
+	 * send an actual error identifier and controlled, human-readable explanations. */
+	private static function history_notice_diagnostic( array $run ): array {
+		$code = (string) ( $run['error']['code'] ?? 'history_unknown' );
+		$native = '';
+		$detail = '';
+		$explanations = [
+			'swq_openai_url_drift' => '原文 URL 或查询参数的完整性校验失败。',
+			'swq_openai_markup_drift' => '原文 HTML 或短代码结构校验失败。',
+			'swq_full_article_token_validation_failed' => '受保护内容标记的完整性校验失败。',
+			'swq_openai_tail_guard_invalid' => '模型未返回完整的正文结束标记。',
+			'swq_openai_output_truncated' => '模型输出达到完成令牌上限。',
+			'swq_openai_http_error' => '模型 API 返回非成功 HTTP 状态。',
+			'swq_history_api_unconfirmed' => '原付费请求没有已核实的响应，需要检查回执后才能恢复。',
+			'swq_history_api_receipt_failed' => '无法持久化或验证 API 请求回执。',
+			'swq_field_translation_failed' => '标题、摘要或其他单字段翻译校验失败。',
+			'history_source_changed' => '原文内容身份或发布资格发生变化。',
+			'history_job_missing_or_cancelled' => '原生后台任务缺失或已取消。',
+			'history_existing_target_requires_review' => '已存在的目标语言文章需要人工检查。',
+		];
+		if ( 'history_native_item_failed' === $code && ! empty( $run['job_id'] ) ) {
+			$job = self::history_native_job( $run['job_id'] );
+			foreach ( $job['results'] ?? [] as $result ) {
+				if ( (int) $result['source_post_id'] !== (int) $run['error']['source_id'] || ! in_array( $result['status'], [ 'failed', 'skipped' ], true ) ) { continue; }
+				$native = (string) ( $result['error_code'] ?? '' );
+				// Older receipts contain only an error message. Recognize exact known
+				// messages; never guess a code from an arbitrary provider response.
+				if ( '' === $native ) {
+					$native = [
+						'One or more original URLs or query parameters changed during translation.' => 'swq_openai_url_drift',
+						'Original HTML tags or shortcodes changed during translation.' => 'swq_openai_markup_drift',
+					][ $result['error'] ?? '' ] ?? '';
+				}
+				if ( 'swq_openai_http_error' === $native && preg_match( '/\AGPT-6\.2 Sol returned HTTP ([1-5][0-9]{2})\.\z/', $result['error'] ?? '', $match ) ) {
+					$detail = ' HTTP ' . $match[1] . '。';
+				} elseif ( 'swq_field_translation_failed' === $native && preg_match( '/\breason=([a-z0-9_]{1,100})\./D', $result['error'] ?? '', $match ) ) {
+					$detail = ' 校验原因代码：' . $match[1] . '。';
+				}
+				break;
+			}
+		}
+		$native = preg_match( '/\A[a-zA-Z0-9_.-]{1,100}\z/', $native ) ? $native : '';
+		$code = preg_match( '/\A[a-zA-Z0-9_.-]{1,100}\z/', $code ) ? $code : 'history_unknown';
+		return [ $code, $native, ( $explanations[ $native ?: $code ] ?? '请查看原生任务及翻译日志中的实际诊断信息。' ) . $detail ];
+	}
+
+	private static function history_notice_schedule( string $id, int $when ): void {
+		if ( ! wp_next_scheduled( self::HISTORY_NOTICE_HOOK, [ $id ] ) && true !== wp_schedule_single_event( max( time(), $when ), self::HISTORY_NOTICE_HOOK, [ $id ], true ) ) {
+			error_log( 'SWQ history notice scheduling failed: ' . $id );
+		}
+	}
+
+	/** Persist a notification independently of the history plan, before returning
+	 * from a blocked transition. Existing blocked runs use the same durable key. */
+	private static function history_notice_ensure( array $run ): void {
+		try {
+			if ( 'blocked' !== ( $run['status'] ?? '' ) || ! is_email( self::option( self::HISTORY_NOTICE_EMAIL, '' ) ) ) { return; }
+			$id = hash( 'sha256', serialize( [ $run['target'], $run['plan'], $run['cursor'], $run['job_id'], $run['error'] ] ) );
+			$key = self::HISTORY_NOTICE_PREFIX . $id;
+			$notice = self::option( $key, [] );
+			if ( ! $notice ) {
+				$source_id = (int) ( $run['error']['source_id'] ?? 0 );
+				$source = $source_id ? get_post( $source_id ) : null;
+				[ $code, $native, $explanation ] = self::history_notice_diagnostic( $run );
+				$time = strtotime( $run['error']['time'] ?? '' );
+				$notice = [
+					'target' => $run['target'], 'source_id' => $source_id,
+					'time' => $time ?: time(), 'title' => $source instanceof WP_Post ? wp_strip_all_tags( $source->post_title ) : '原文不存在',
+					'url' => $source instanceof WP_Post ? (string) get_permalink( $source ) : '',
+					'edit_url' => $source_id ? admin_url( 'post.php?post=' . $source_id . '&action=edit' ) : '',
+					'completed' => count( $run['published'] ), 'remaining' => count( $run['ids'] ) - $run['cursor'],
+					'code' => $code, 'native_code' => $native, 'explanation' => $explanation,
+					'status' => 'pending', 'attempts' => 0, 'next_at' => time(),
+				];
+				if ( ! self::put_option( $key, $notice ) ) { return; }
+			}
+			if ( in_array( $notice['status'], [ 'pending', 'sending' ], true ) ) { self::history_notice_schedule( $id, $notice['next_at'] ); }
+		} catch ( Throwable $e ) {
+			// Notification storage and scheduling must never change a translation result.
+			error_log( 'SWQ history notice could not be queued.' );
+		}
+	}
+
+	/** Separate CLI Cron event, never a mail request under the translation mutex.
+	 * Persist the claim before wp_mail. An interrupted send is ambiguous and is
+	 * recorded for review rather than automatically risking a duplicate message. */
+	public static function history_notice_send( string $id ): void {
+		if ( PHP_SAPI !== 'cli' || self::$locked || ! preg_match( '/\A[a-f0-9]{64}\z/', $id ) ) { return; }
+		global $wpdb;
+		$lock = 'swq_notice_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix . ':' . $id ), 0, 48 );
+		if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) ) { return; }
+		$key = self::HISTORY_NOTICE_PREFIX . $id;
+		try {
+			$notice = self::option( $key, [] );
+			if ( ! $notice || ! in_array( $notice['status'], [ 'pending', 'sending' ], true ) ) { return; }
+			if ( 'sending' === $notice['status'] ) {
+				$notice['status'] = 'uncertain';
+				if ( self::put_option( $key, $notice ) ) { wp_clear_scheduled_hook( self::HISTORY_NOTICE_HOOK, [ $id ] ); }
+				return;
+			}
+			if ( $notice['next_at'] > time() ) { self::history_notice_schedule( $id, $notice['next_at'] ); return; }
+			$to = self::option( self::HISTORY_NOTICE_EMAIL, '' );
+			if ( ! is_email( $to ) ) { return; }
+			++$notice['attempts'];
+			$notice['status'] = 'sending';
+			$notice['last_attempt_at'] = time();
+			$notice['next_at'] = time() + ( 1 === $notice['attempts'] ? 300 : 900 );
+			if ( ! self::put_option( $key, $notice ) ) { return; }
+			// A durable follow-up also handles a process interruption before the
+			// result is saved. Completed events make this callback a no-op.
+			self::history_notice_schedule( $id, $notice['next_at'] );
+			$body = implode( "\n", [
+				'历史文章翻译已阻断，请核实后使用正式恢复机制。',
+				'目标语言：' . $notice['target'],
+				'阻断时间（北京时间）：' . wp_date( 'Y-m-d H:i:s', $notice['time'], new DateTimeZone( 'Asia/Shanghai' ) ),
+				'中文文章 ID：' . $notice['source_id'], '中文标题：' . $notice['title'],
+				'正式访问地址：' . $notice['url'], '后台编辑地址：' . $notice['edit_url'],
+				'已完成：' . $notice['completed'], '剩余：' . $notice['remaining'],
+				'任务错误：' . $notice['code'],
+				'底层错误：' . ( $notice['native_code'] ?: ( 'history_native_item_failed' === $notice['code'] ? '原生回执未保存错误代码' : $notice['code'] ) ),
+				'说明：' . $notice['explanation'], '通知事件：' . $id,
+			] );
+			// Prefer a local mail submission service. Bound SMTP operations if an
+			// existing wp_mail integration uses PHPMailer SMTP rather than sendmail.
+			$restore_timeout = null;
+			$limit = static function ( $mailer ) use ( &$restore_timeout ) {
+				if ( 'smtp' !== $mailer->Mailer ) { return; }
+				$smtp = $mailer->getSMTPInstance();
+				$old_timeout = $mailer->Timeout; $old_limit = $smtp->Timelimit; $old_smtp_timeout = $smtp->getTimeout();
+				$restore_timeout = static function () use ( $mailer, $smtp, $old_timeout, $old_limit, $old_smtp_timeout ) {
+					$mailer->Timeout = $old_timeout; $smtp->Timelimit = $old_limit; $smtp->setTimeout( $old_smtp_timeout );
+				};
+				$mailer->Timeout = 5; $smtp->Timelimit = 5;
+			};
+			add_action( 'phpmailer_init', $limit, PHP_INT_MAX );
+			try {
+				$accepted = wp_mail( $to, '[博客历史翻译阻断] ' . $notice['target'] . ' / ID ' . $notice['source_id'], $body, [ 'Content-Type: text/plain; charset=UTF-8' ] );
+				$notice['status'] = $accepted ? 'accepted' : ( $notice['attempts'] >= self::HISTORY_NOTICE_ATTEMPTS ? 'exhausted' : 'pending' );
+			} catch ( Throwable $e ) {
+				$notice['status'] = 'uncertain';
+			} finally {
+				remove_action( 'phpmailer_init', $limit, PHP_INT_MAX );
+				if ( $restore_timeout ) { $restore_timeout(); }
+			}
+			if ( self::put_option( $key, $notice ) && 'pending' !== $notice['status'] ) { wp_clear_scheduled_hook( self::HISTORY_NOTICE_HOOK, [ $id ] ); }
+		} catch ( Throwable $e ) {
+			error_log( 'SWQ history notice execution needs review: ' . $id );
+		} finally {
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
 	}
 
 	public static function history_run_control( string $target, string $action ) {
@@ -885,6 +1041,7 @@ final class SWQ_Multilingual_Relations {
 			$key = 'swq_ml_history_run_' . $target;
 			$run = self::option( $key, [] );
 			if ( ! current_user_can( 'publish_posts' ) || ! $run || ! in_array( $action, [ 'pause', 'resume' ], true ) || 'completed' === $run['status'] ) { return new WP_Error( 'swq_history_control_invalid', 'No controllable history run.' ); }
+			self::history_notice_ensure( $run );
 			if ( 'pause' === $action ) {
 				$run['status'] = 'paused';
 			} else {
@@ -1271,6 +1428,7 @@ final class SWQ_Multilingual_Relations {
 		self::locked( static function () use ( $target ) {
 			$key = 'swq_ml_history_run_' . $target;
 			$run = self::option( $key, [] );
+			self::history_notice_ensure( $run );
 			if ( ! $run || 'running' !== $run['status'] ) { self::auto_tick( $target ); return; }
 			$previous_user = get_current_user_id();
 			wp_set_current_user( $run['actor'] );
@@ -2032,6 +2190,7 @@ add_filter( 'rest_endpoints', static function ( array $endpoints ): array {
 
 add_filter( 'cron_schedules', static function ( $schedules ) { $schedules['swq_ml_history_five_minutes'] = [ 'interval' => 300, 'display' => 'SWQ history coordinator' ]; return $schedules; } );
 add_action( 'swq_ml_history_tick', [ SWQ_Multilingual_Relations::class, 'history_tick' ], 10, 1 );
+add_action( 'swq_ml_history_block_notice', [ SWQ_Multilingual_Relations::class, 'history_notice_send' ], 10, 1 );
 add_action( 'pre_post_update', [ SWQ_Multilingual_Relations::class, 'auto_before_post_update' ], 10, 2 );
 add_action( 'transition_post_status', [ SWQ_Multilingual_Relations::class, 'auto_first_publication' ], 10, 3 );
 add_action( 'wp_after_insert_post', [ SWQ_Multilingual_Relations::class, 'auto_new_post' ], PHP_INT_MAX, 4 );
