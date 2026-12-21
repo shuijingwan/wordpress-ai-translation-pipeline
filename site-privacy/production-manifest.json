@@ -1,0 +1,91 @@
+{
+  "scope": "production",
+  "snippets": {
+    "controller": {
+      "id": 17917,
+      "title": "Google Analytics (GA4)",
+      "sha256": "6c9502ddaa1eca0245f87512537fdc481e8b1a3e0cf8a8b3ea5b58db284c4443",
+      "code_type": "html",
+      "location": "site_wide_header",
+      "priority": 10,
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "new_title": "GA4 与百度统计隐私同意控制"
+    },
+    "duplicate": {
+      "id": 17860,
+      "title": "百度统计",
+      "sha256": "0f8db58b5f826c54d1c92ba2d8f6df55c4ac7600c900956ac62fca4bd0cbfb5d",
+      "code_type": "js",
+      "location": "site_wide_header",
+      "priority": 10,
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    "advertising": {
+      "id": 18205,
+      "title": "Google Adsense",
+      "sha256": "7eaf15ee143fea6735c3650ee01730a6bb8e4ba5aadf63e5d3cd32f6f33337ed",
+      "code_type": "html",
+      "location": "site_wide_header",
+      "priority": 10,
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    }
+  },
+  "policies": {
+    "zh": {
+      "id": 8034,
+      "sha256": "d9b6944619c243a8f176fa206a5d5366938c788857103e7ee5af3771c5f4b2ce",
+      "slug": "%e9%9a%90%e7%a7%81%e6%94%bf%e7%ad%96",
+      "title": "隐私政策",
+      "url": "https://www.shuijingwanwq.com/隐私政策/",
+      "file": "policies/zh.html"
+    },
+    "en": {
+      "id": 20110,
+      "sha256": "63819c417b32ba31058a1d1dc2e0d90b34be63e91aadbd2c71c9cc249e1abf32",
+      "slug": "privacy-policy",
+      "title": "Privacy Policy",
+      "url": "https://en.shuijingwanwq.com/privacy-policy/",
+      "file": "policies/en.html"
+    },
+    "ja": {
+      "id": 28423,
+      "sha256": "399f9fcd3c338b841b5f0f7991706fc3fc7f721facd68afdfa9879f61dc2dd00",
+      "slug": "%e3%83%97%e3%83%a9%e3%82%a4%e3%83%90%e3%82%b7%e3%83%bc%e3%83%9d%e3%83%aa%e3%82%b7%e3%83%bc",
+      "title": "プライバシーポリシー",
+      "url": "https://ja.shuijingwanwq.com/プライバシーポリシー/",
+      "file": "policies/ja.html"
+    }
+  },
+  "menus": {
+    "zh": {
+      "id": 17749,
+      "sha256": "42b5c0f7ab069f9e20f01931883d97e60d99fc94abedef0ca137622c461b2785",
+      "label": "隐私政策",
+      "choices_label": "隐私选择",
+      "policy_link_exists": false
+    },
+    "en": {
+      "id": 17750,
+      "sha256": "2543cda4efad9861896358adf80b81354eb4643a3589e2ac075e83a2adeb00a7",
+      "label": "Privacy Policy",
+      "choices_label": "Privacy choices",
+      "policy_link_exists": false
+    },
+    "ja": {
+      "id": 28426,
+      "sha256": "c7057bcb004f3846fa79a09d12f75a751359a81e08c7cc8160b773c80d2e7875",
+      "label": "プライバシーポリシー",
+      "choices_label": "プライバシー設定",
+      "policy_link_exists": true
+    }
+  },
+  "original_groups": [
+    {
+      "zh": 8034,
+      "ja": 28423
+    },
+    {
+      "en": 20110
+    }
+  ]
+}

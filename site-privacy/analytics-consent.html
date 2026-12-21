@@ -1,0 +1,219 @@
+<!-- SWQ privacy controller for WPCode 17917. Existing AdSense CMP and tag IDs. -->
+<script>
+(function () {
+  'use strict';
+
+  const gaID = 'G-89CMTD9395';
+  const baiduID = 'abd646c01c6bac23ff98b9f3b12c32f1';
+  // The approved Analytics default for visitors outside the CMP's applicable
+  // consent requirements is a policy default, not a consent update.
+  const allowAnalyticsWhenNotApplicable = true;
+  const forceMessage = new URLSearchParams(window.location.search).get('fc') === 'alwaysshow';
+  if (!/^G-[A-Z0-9]+$/.test(gaID) || !/^[a-f0-9]{32}$/i.test(baiduID)) {
+    return;
+  }
+
+  // A cached document or a repeated snippet execution must initialize only once.
+  if (window.swqPrivacyControllerInitialized) return;
+  window.swqPrivacyControllerInitialized = true;
+
+  window.dataLayer = window.dataLayer || [];
+  window.gtag = window.gtag || function () { window.dataLayer.push(arguments); };
+  window['ga-disable-' + gaID] = true;
+  window.gtag('consent', 'default', {analytics_storage: 'denied'});
+
+  let googleLoaded = false;
+  let baiduLoaded = false;
+  let baiduEnabled = false;
+  let lastDecision = '';
+  let lastGoogleUpdate = null;
+  let observation = 0;
+  let listening = false;
+  let consentModeReady = false;
+  let latestTC = null;
+  let applicableConsentSeen = false;
+  let revocationPending = false;
+
+  function loadScript(url) {
+    const script = document.createElement('script');
+    script.async = true;
+    script.src = url;
+    document.head.appendChild(script);
+  }
+
+  function setGoogle(enabled) {
+    window['ga-disable-' + gaID] = !enabled;
+    if (!enabled || googleLoaded) return;
+    googleLoaded = true;
+    window.gtag('js', new Date());
+    window.gtag('config', gaID, {
+      allow_google_signals: false,
+      allow_ad_personalization_signals: false
+    });
+    loadScript('https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(gaID));
+  }
+
+  function setBaidu(enabled) {
+    if (!enabled && !baiduLoaded) return;
+    if (baiduEnabled === enabled) return;
+    baiduEnabled = enabled;
+    window._hmt = window._hmt || [];
+    window._hmt.push(['_setAutoTracking', enabled]);
+    if (enabled && !baiduLoaded) {
+      baiduLoaded = true;
+      loadScript('https://hm.baidu.com/hm.js?' + encodeURIComponent(baiduID));
+    }
+  }
+
+  function analyticsUpdate() {
+    for (let i = window.dataLayer.length - 1; i >= 0; i--) {
+      const entry = window.dataLayer[i];
+      if (entry && entry[0] === 'consent' && entry[1] === 'update' &&
+          entry[2] && typeof entry[2].analytics_storage === 'string') {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function googleConsent() {
+    const fc = window.googlefc;
+    if (!fc || typeof fc.getGoogleConsentModeValues !== 'function') return null;
+    try {
+      const status = fc.getGoogleConsentModeValues().analyticsStoragePurposeConsentStatus;
+      const values = fc.ConsentModePurposeStatusEnum;
+      if (!values || !Number.isInteger(status)) return null;
+      if (status === values.CONSENT_MODE_PURPOSE_STATUS_GRANTED) return 'granted';
+      if (status === values.CONSENT_MODE_PURPOSE_STATUS_DENIED) return 'denied';
+      if (status === values.CONSENT_MODE_PURPOSE_STATUS_NOT_APPLICABLE) return 'not-applicable';
+    } catch (_) {
+      // The CMP may still be loading its consent mode values.
+    }
+    return null;
+  }
+
+  function completedChoice(tc) {
+    return tc && tc.cmpStatus === 'loaded' && tc.gdprApplies === true && typeof tc.tcString === 'string' && tc.tcString.trim() &&
+      (tc.eventStatus === 'tcloaded' || tc.eventStatus === 'useractioncomplete');
+  }
+
+  function reconcileGoogle() {
+    const currentObservation = ++observation;
+    setGoogle(false);
+    const tc = latestTC;
+    if (revocationPending || !consentModeReady || !tc || tc.cmpStatus !== 'loaded') return;
+
+    if (tc.gdprApplies === false) {
+      const update = analyticsUpdate();
+      if (allowAnalyticsWhenNotApplicable && !forceMessage && !applicableConsentSeen &&
+          tc.eventStatus !== 'cmpuishown' &&
+          googleConsent() === 'not-applicable' &&
+          (!update || update[2].analytics_storage === 'granted')) {
+        // The GA library is still blocked on the initial page. Set the
+        // approved policy default before configuring measurement.
+        if (!googleLoaded) window.gtag('consent', 'default', {analytics_storage: 'granted'});
+        setGoogle(true);
+      }
+      return;
+    }
+
+    if (!completedChoice(tc)) return;
+
+    // A new TCF decision can arrive before the corresponding Google update.
+    // Keep measurement disabled until both describe the completed choice.
+    const sameDecision = lastDecision === tc.tcString;
+    function settle(attempt) {
+      if (currentObservation !== observation) return;
+      const update = analyticsUpdate();
+      const consent = googleConsent();
+      if (update && (consent === 'granted' || consent === 'denied') &&
+          update[2].analytics_storage === consent &&
+          (sameDecision || update !== lastGoogleUpdate)) {
+        lastDecision = tc.tcString;
+        lastGoogleUpdate = update;
+        setGoogle(consent === 'granted');
+        return;
+      }
+      if (attempt < 20) setTimeout(function () { settle(attempt + 1); }, 100);
+    }
+    settle(0);
+  }
+
+  function onConsent(tc, success) {
+    latestTC = success ? tc : null;
+    if (latestTC && latestTC.gdprApplies === true) applicableConsentSeen = true;
+    // A cached tcloaded callback while the CMP is being reopened is not a new choice.
+    if (revocationPending && completedChoice(latestTC) &&
+        latestTC.eventStatus === 'useractioncomplete') {
+      revocationPending = false;
+    }
+    const ownPurposes = completedChoice(latestTC) && !revocationPending
+      ? (latestTC.publisher || {}).consents || {} : {};
+    setBaidu(ownPurposes[1] === true && ownPurposes[8] === true);
+    reconcileGoogle();
+    updatePrivacyControls();
+  }
+
+  function canRevoke() {
+    const fc = window.googlefc;
+    return !!(latestTC && latestTC.cmpStatus === 'loaded' &&
+      latestTC.gdprApplies === true && fc && typeof fc.showRevocationMessage === 'function');
+  }
+
+  function updatePrivacyControls() {
+    for (const button of document.querySelectorAll('button[data-swq-privacy-revoke]')) {
+      button.hidden = !canRevoke();
+    }
+  }
+
+  function openRevocation() {
+    // Suspend both measurement services while the visitor changes the CMP choice.
+    revocationPending = true;
+    ++observation;
+    setGoogle(false);
+    setBaidu(false);
+    try {
+      window.googlefc.showRevocationMessage();
+    } catch (_) {
+      // Keep measurement suspended if the existing CMP cannot reopen.
+    }
+  }
+
+  // Localized footer links also link to the policy's choice section. With a ready
+  // applicable CMP they open its existing dialog directly; otherwise navigation
+  // provides the explanatory page and any other available controls.
+  document.addEventListener('click', function (event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
+        event.shiftKey || event.altKey || !canRevoke()) return;
+    const target = event.target.closest?.('button[data-swq-privacy-revoke], .swq-privacy-choices a, a.swq-privacy-choices');
+    if (!target) return;
+    event.preventDefault();
+    openRevocation();
+  });
+
+  function listen() {
+    if (listening || typeof window.__tcfapi !== 'function') return;
+    listening = true;
+    try {
+      window.__tcfapi('addEventListener', 2, onConsent);
+    } catch (_) {
+      listening = false;
+    }
+  }
+
+  window.googlefc = window.googlefc || {};
+  window.googlefc.callbackQueue = window.googlefc.callbackQueue || [];
+  window.googlefc.callbackQueue.push({CONSENT_API_READY: function () {
+    listen();
+    updatePrivacyControls();
+  }});
+  window.googlefc.callbackQueue.push({CONSENT_DATA_READY: listen});
+  window.googlefc.callbackQueue.push({CONSENT_MODE_DATA_READY: function () {
+    consentModeReady = true;
+    listen();
+    reconcileGoogle();
+  }});
+  document.addEventListener('DOMContentLoaded', updatePrivacyControls, {once: true});
+  listen();
+})();
+</script>
