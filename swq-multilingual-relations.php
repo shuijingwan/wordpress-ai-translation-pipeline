@@ -15,6 +15,7 @@ final class SWQ_Multilingual_Relations {
 	private const SERIES_SOURCE_ORDER = '_swq_ml_series_source_order';
 	private static array $series_orders = [];
 	private static bool $ordering_series = false;
+	private static array $first_publication_tags = [];
 
 	/** Serialize our mutation paths across requests and hosts on this database. */
 	public static function locked( callable $callback ) {
@@ -391,9 +392,9 @@ final class SWQ_Multilingual_Relations {
 		return self::language( 'term', $id ) === $to ? $result : new WP_Error( 'swq_ml_language_save_failed', 'The new term language was not saved.', [ 'term_id' => $id ] );
 	}
 
-	/** Resolve a term, with no placeholder creation and no language reassignment. */
-	public static function resolve_term( int $id, string $to, string $from, ?string $translated_name = null, ?string $translated_description = null ) {
-		return self::locked( static function () use ( $id, $to, $from, $translated_name, $translated_description ) {
+	/** Resolve a term without placeholder creation. Verify-only returns 0 for unfinished work without mutation. */
+	public static function resolve_term( int $id, string $to, string $from, ?string $translated_name = null, ?string $translated_description = null, bool $verify_only = false ) {
+		return self::locked( static function () use ( $id, $to, $from, $translated_name, $translated_description, $verify_only ) {
 			if ( $error = self::pending_error() ) {
 				return $error;
 			}
@@ -406,6 +407,7 @@ final class SWQ_Multilingual_Relations {
 			if ( is_wp_error( $group ) ) {
 				return $group;
 			}
+			if ( $verify_only && ! isset( $group[$to] ) ) { return 0; }
 			$parent = 0;
 			if ( is_taxonomy_hierarchical( $term->taxonomy ) && $term->parent ) {
 				// Resolve from root to leaf; reject corrupt cycles before recursive creation.
@@ -419,8 +421,8 @@ final class SWQ_Multilingual_Relations {
 						return new WP_Error( 'swq_ml_parent_mismatch', 'An existing translated child lacks a linked target parent.' );
 					}
 				}
-				$parent = self::resolve_term( (int) $term->parent, $to, $from );
-				if ( is_wp_error( $parent ) ) {
+				$parent = self::resolve_term( (int) $term->parent, $to, $from, null, null, $verify_only );
+				if ( is_wp_error( $parent ) || ( $verify_only && ! $parent ) ) {
 					return $parent;
 				}
 			}
@@ -432,7 +434,7 @@ final class SWQ_Multilingual_Relations {
 				if ( null !== $translated_name && $existing->name !== self::stored_name( $translated_name, $term->taxonomy ) ) {
 					return new WP_Error( 'swq_ml_existing_name_mismatch', 'The linked target name differs from the supplied formal translation; review the historical term before changing it.', [ 'source_id' => $id, 'target_id' => $existing->term_id ] );
 				}
-				return self::resolve_series_membership( $term, $group[$to], $from, $to );
+				return self::resolve_series_membership( $term, $group[$to], $from, $to, $verify_only );
 			}
 			if ( ! current_user_can( get_taxonomy( $term->taxonomy )->cap->manage_terms ) ) {
 				return new WP_Error( 'swq_ml_term_forbidden', 'The current user cannot manage translated terms.' );
@@ -514,7 +516,7 @@ final class SWQ_Multilingual_Relations {
 	}
 
 	/** PublishPress Series stores series categories on a private grouping post, not on articles. */
-	private static function resolve_series_membership( WP_Term $source, int $target, string $from, string $to ) {
+	private static function resolve_series_membership( WP_Term $source, int $target, string $from, string $to, bool $verify_only = false ) {
 		if ( ! function_exists( 'ppseries_get_series_slug' ) || ! function_exists( 'orgseries_group_id' )
 			|| $source->taxonomy !== ppseries_get_series_slug() || ! pll_is_translated_taxonomy( 'series_group' ) ) {
 			return $target;
@@ -530,13 +532,14 @@ final class SWQ_Multilingual_Relations {
 		}
 		$mapped = [];
 		foreach ( $source_ids as $id ) {
-			$translated = self::resolve_term( (int) $id, $to, $from );
-			if ( is_wp_error( $translated ) ) {
+			$translated = self::resolve_term( (int) $id, $to, $from, null, null, $verify_only );
+			if ( is_wp_error( $translated ) || ( $verify_only && ! $translated ) ) {
 				return $translated;
 			}
 			$mapped[] = $translated;
 		}
 		$group = orgseries_group_id( $target, false );
+		if ( $verify_only && ! $group ) { return 0; }
 		if ( ! $group && current_user_can( get_taxonomy( 'series_group' )->cap->assign_terms ) ) {
 			$group = orgseries_group_id( $target );
 		}
@@ -554,6 +557,7 @@ final class SWQ_Multilingual_Relations {
 			}
 		}
 		$missing = array_diff( $mapped, $existing );
+		if ( $verify_only ) { return $missing ? 0 : $target; }
 		if ( $missing ) {
 			if ( ! current_user_can( get_taxonomy( 'series_group' )->cap->assign_terms ) ) {
 				return new WP_Error( 'swq_ml_series_group_forbidden', 'The current user cannot assign series categories.' );
@@ -951,21 +955,58 @@ final class SWQ_Multilingual_Relations {
 	}
 
 	/** Save only an identity during an editor request. The existing CLI coordinator does all generation. */
-	private static function auto_record( string $kind, int $id, int $actor, int $term_id = 0 ): void {
-		if ( ! $actor || ! self::auto_enabled( $kind ) ) { return; }
+	private static function auto_record( string $kind, int $id, int $actor, int $term_id = 0, array $initial_tags = [] ): bool {
+		if ( ! $actor || ! self::auto_enabled( $kind ) ) { return false; }
 		$key = 'swq_ml_auto_task_' . $kind . '_' . $id . ( $term_id ? '_' . $term_id : '' );
 		$targets = array_fill_keys( self::auto_targets(), [ 'status' => 'pending' ] );
-		if ( ! add_option( $key, [ 'kind' => $kind, 'source_id' => $id, 'term_id' => $term_id, 'actor' => $actor, 'targets' => $targets, 'created_at' => gmdate( 'c' ) ], '', false ) && ! self::option( $key ) ) { error_log( 'SWQ automatic task could not be recorded: ' . $key ); return; }
+		$task = [ 'kind' => $kind, 'source_id' => $id, 'term_id' => $term_id, 'actor' => $actor, 'targets' => $targets, 'created_at' => gmdate( 'c' ) ];
+		if ( 'post' === $kind && $initial_tags ) { $task['initial_tags'] = array_map( 'intval', $initial_tags ); }
+		if ( ! add_option( $key, $task, '', false ) && ! self::option( $key ) ) { error_log( 'SWQ automatic task could not be recorded: ' . $key ); return false; }
 		$coordinator = (string) self::option( 'swq_ml_auto_coordinator', '' );
-		if ( ! self::schedule_history_run( $coordinator ) ) { error_log( 'SWQ automatic translation schedule needs review: ' . $key ); }
+		if ( ! self::schedule_history_run( $coordinator ) ) { error_log( 'SWQ automatic translation schedule needs review: ' . $key ); return false; }
+		return true;
+	}
+
+	/** Capture initial tags before Core assigns them, and before REST assigns them after the transition. */
+	public static function auto_before_post_update( int $id, array $data ): void {
+		if ( 'publish' === ( $data['post_status'] ?? '' ) && 'publish' !== get_post_status( $id ) && 'post' === ( $data['post_type'] ?? '' ) && self::auto_enabled( 'post' ) ) {
+			self::$first_publication_tags[$id] ??= [];
+		}
+	}
+
+	public static function auto_first_publication( string $new, string $old, WP_Post $post ): void {
+		if ( 'publish' === $new && 'publish' !== $old && 'post' === $post->post_type && self::auto_enabled( 'post' ) ) {
+			self::$first_publication_tags[$post->ID] ??= [];
+		}
+	}
+
+	public static function auto_flush_unclaimed_tags(): void {
+		foreach ( self::$first_publication_tags as $post_id => $tags ) {
+			foreach ( $tags as $term_id => $actor ) { self::auto_record( 'tag', $post_id, $actor, $term_id ); }
+		}
+		self::$first_publication_tags = [];
 	}
 
 	public static function auto_new_post( int $id, WP_Post $post, bool $update, ?WP_Post $previous ): void {
-		if ( ! self::auto_enabled( 'post' ) || 'post' !== $post->post_type || 'publish' !== $post->post_status || '' !== $post->post_password || ( $previous && 'publish' === $previous->post_status ) || wp_is_post_revision( $id ) || wp_is_post_autosave( $id ) || get_post_meta( $id, SlyTranslate\AutoPublishTranslationService::GENERATED_META_KEY, true ) || ( pll_get_post_language( $id ) && pll_get_post_language( $id ) !== self::CANONICAL_TAG_LANGUAGE ) ) { return; }
-		$history = self::option( 'swq_ml_history_run_' . self::option( 'swq_ml_auto_coordinator', '' ), [] );
-		if ( in_array( $id, $history['ids'] ?? [], true ) ) { return; }
-		$actor = get_current_user_id() ?: (int) $post->post_author;
-		if ( user_can( $actor, 'edit_post', $id ) && user_can( $actor, 'publish_posts' ) ) { self::auto_record( 'post', $id, $actor ); }
+		$initial_tags = self::$first_publication_tags[$id] ?? [];
+		unset( self::$first_publication_tags[$id] );
+		$covered = false;
+		try {
+			if ( ! self::auto_enabled( 'post' ) || 'post' !== $post->post_type || 'publish' !== $post->post_status || '' !== $post->post_password || ( $previous && 'publish' === $previous->post_status ) || wp_is_post_revision( $id ) || wp_is_post_autosave( $id ) || get_post_meta( $id, SlyTranslate\AutoPublishTranslationService::GENERATED_META_KEY, true ) || ( pll_get_post_language( $id ) && pll_get_post_language( $id ) !== self::CANONICAL_TAG_LANGUAGE ) ) { return; }
+			$history = self::option( 'swq_ml_history_run_' . self::option( 'swq_ml_auto_coordinator', '' ), [] );
+			if ( in_array( $id, $history['ids'] ?? [], true ) ) { return; }
+			$actor = get_current_user_id() ?: (int) $post->post_author;
+			if ( user_can( $actor, 'edit_post', $id ) && user_can( $actor, 'publish_posts' ) ) {
+				$existing = self::option( 'swq_ml_auto_task_post_' . $id );
+				$recorded = self::auto_record( 'post', $id, $actor, 0, array_keys( $initial_tags ) );
+				$covered = $recorded && ! $existing;
+			}
+		} finally {
+			// Existing/re-published articles and unsuccessful post enqueue retain independent tag work.
+			if ( ! $covered ) {
+				foreach ( $initial_tags as $term_id => $actor ) { self::auto_record( 'tag', $id, $actor, $term_id ); }
+			}
+		}
 	}
 
 	public static function auto_new_term( int $id, int $tt_id, string $taxonomy ): void {
@@ -978,7 +1019,10 @@ final class SWQ_Multilingual_Relations {
 		if ( self::$locked || 'post_tag' !== $taxonomy || ! self::auto_enabled( 'tag' ) || 'post' !== get_post_type( $post_id ) || 'publish' !== get_post_status( $post_id ) || pll_get_post_language( $post_id ) !== self::CANONICAL_TAG_LANGUAGE || ! current_user_can( 'edit_post', $post_id ) ) { return; }
 		foreach ( array_diff( $tt_ids, $old_tt_ids ) as $tt_id ) {
 			$term = get_term_by( 'term_taxonomy_id', (int) $tt_id, 'post_tag' );
-			if ( $term instanceof WP_Term ) { self::auto_record( 'tag', $post_id, get_current_user_id(), $term->term_id ); }
+			if ( ! $term instanceof WP_Term ) { continue; }
+			if ( isset( self::$first_publication_tags[$post_id] ) ) {
+				self::$first_publication_tags[$post_id][$term->term_id] = get_current_user_id();
+			} else { self::auto_record( 'tag', $post_id, get_current_user_id(), $term->term_id ); }
 		}
 	}
 
@@ -1032,28 +1076,71 @@ final class SWQ_Multilingual_Relations {
 		}
 	}
 
-	private static function auto_resolve_terms( string $key, array $task, string $target ) {
+	private static function auto_resolve_terms( string $key, array $task, string $target, bool $verify_only = false ) {
 		$id = 'term' === $task['kind'] ? $task['source_id'] : $task['term_id'];
 		if ( 'tag' === $task['kind'] ) {
 			$source_tags = self::post_tags( $task['source_id'] );
 			if ( is_wp_error( $source_tags ) || ! in_array( self::canonical_term( $id ), $source_tags, true ) ) { return is_wp_error( $source_tags ) ? $source_tags : new WP_Error( 'swq_auto_tag_removed', 'The tag is no longer assigned to the published source.' ); }
 		}
-		return SWQ_AI_Translation_Pipeline::with_automatic_receipts( self::auto_scope( $key, $task, $target ), static function () use ( $task, $target, $id, $key ) {
-			$translated = self::resolve_term( $id, $target, self::CANONICAL_TAG_LANGUAGE );
-			if ( is_wp_error( $translated ) ) { return $translated; }
+		$resolve = static function () use ( $task, $target, $id, $key, $verify_only ) {
+			$translated = self::resolve_term( $id, $target, self::CANONICAL_TAG_LANGUAGE, null, null, $verify_only );
+			if ( is_wp_error( $translated ) || ! $translated ) { return $translated; }
 			if ( 'tag' === $task['kind'] ) {
 				$group = self::group( 'post', $task['source_id'] );
 				if ( is_wp_error( $group ) ) { return $group; }
 				if ( isset( $group[$target] ) && 'publish' === get_post_status( $group[$target] ) ) {
-					add_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX );
-					try { $assigned = wp_add_object_terms( $group[$target], [ $translated ], 'post_tag' ); }
-					finally { remove_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX ); }
-					if ( is_wp_error( $assigned ) || ! has_term( $translated, 'post_tag', $group[$target] ) ) { return new WP_Error( 'swq_auto_tag_assignment', 'Could not verify the target tag association.' ); }
+					$tags = self::post_tags( $group[$target] );
+					if ( is_wp_error( $tags ) ) { return $tags; }
+					if ( ! in_array( $translated, $tags, true ) ) {
+						if ( $verify_only ) { return 0; }
+						add_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX );
+						try { $assigned = wp_add_object_terms( $group[$target], [ $translated ], 'post_tag' ); }
+						finally { remove_filter( 'pll_copy_taxonomies', [ self::class, 'exclude_tag_sync' ], PHP_INT_MAX ); }
+						$actual = self::post_tags( $group[$target] );
+						if ( is_wp_error( $assigned ) || is_wp_error( $actual ) || ! in_array( $translated, $actual, true ) ) { return new WP_Error( 'swq_auto_tag_assignment', 'Could not verify the target tag association.' ); }
+					}
 				}
 			}
-			self::auto_cdn_record( $key, $target, 'tag' === $task['kind'] ? 'post' : 'term', $task['source_id'] );
+			if ( ! $verify_only ) { self::auto_cdn_record( $key, $target, 'tag' === $task['kind'] ? 'post' : 'term', $task['source_id'] ); }
 			return $translated;
-		} );
+		};
+		return $verify_only ? $resolve() : SWQ_AI_Translation_Pipeline::with_automatic_receipts( self::auto_scope( $key, $task, $target ), $resolve );
+	}
+
+	/** A reused/missing or failed article must not swallow real independent initial tag work. */
+	private static function auto_record_unmet_initial_tags( array $task, string $target ) {
+		if ( empty( $task['initial_tags'] ) || ! self::auto_enabled( 'tag' ) || ! self::auto_source_valid( $task ) ) { return false; }
+		$source_tags = self::post_tags( $task['source_id'] );
+		if ( is_wp_error( $source_tags ) ) { return $source_tags; }
+		$deferred = false;
+		foreach ( $task['initial_tags'] as $id ) {
+			if ( ! in_array( self::canonical_term( (int) $id ), $source_tags, true ) ) { continue; }
+			$tag = [ 'kind' => 'tag', 'source_id' => $task['source_id'], 'term_id' => (int) $id ];
+			$resolved = self::auto_resolve_terms( '', $tag, $target, true );
+			if ( is_wp_error( $resolved ) || ! $resolved ) {
+				if ( ! self::auto_record( 'tag', $task['source_id'], $task['actor'], (int) $id ) ) { return new WP_Error( 'swq_auto_tag_record_failed', 'Could not retain initial tag work after the article step.' ); }
+				$deferred = true;
+			}
+		}
+		return $deferred;
+	}
+
+	private static function auto_term_step( string $key, array $task, string $target, array $entry, bool &$worked ) {
+		$resolved = self::auto_resolve_terms( $key, $task, $target, true );
+		if ( is_wp_error( $resolved ) ) { return $resolved; }
+		if ( ! $resolved ) {
+			if ( $worked ) { return null; }
+			$entry['work_started'] = true;
+			$task['targets'][$target] = $entry;
+			if ( ! self::put_option( $key, $task ) ) { return new WP_Error( 'swq_auto_save_failed', 'Could not record independent term work before mutation.' ); }
+			$worked = true;
+			$resolved = self::auto_resolve_terms( $key, $task, $target );
+		} elseif ( ! empty( $entry['work_started'] ) ) {
+			// A previous real operation may have committed the association before its CDN receipt.
+			self::auto_cdn_record( $key, $target, 'tag' === $task['kind'] ? 'post' : 'term', $task['source_id'] );
+		}
+		if ( is_wp_error( $resolved ) ) { return $resolved; }
+		return $resolved ? [ 'status' => 'completed', 'target_id' => $resolved ] : new WP_Error( 'swq_auto_term_incomplete', 'The target term could not be verified.' );
 	}
 
 	private static function auto_post_step( string $key, array $task, string $target, array $entry ) {
@@ -1104,7 +1191,15 @@ final class SWQ_Multilingual_Relations {
 		// A dispatched native worker owns the boundary; then prioritize new articles and their native term preflight.
 		$priority = static fn( array $item ): int => 'pending' !== $item[3]['status'] ? 0 : ( 'post' === $item[1]['kind'] ? 1 : 2 );
 		usort( $pending, static fn( array $a, array $b ): int => $priority( $a ) <=> $priority( $b ) );
+		$started = microtime( true );
+		$checked = 0;
+		$worked = false;
 		foreach ( $pending as [ $key, $task, $target, $entry ] ) {
+			// Settle inexpensive verified work together; retain one real operation per tick.
+			if ( ++$checked > 128 || microtime( true ) - $started >= 20 ) { return true; }
+			$task = self::option( $key, $task );
+			$entry = $task['targets'][$target] ?? [];
+			if ( ! in_array( $entry['status'] ?? '', [ 'pending', 'queued', 'enqueuing' ], true ) ) { continue; }
 			if ( ! self::auto_enabled( $task['kind'] ) || ! in_array( $target, self::auto_targets(), true ) ) { continue; }
 			$previous_user = get_current_user_id();
 			wp_set_current_user( $task['actor'] );
@@ -1115,15 +1210,31 @@ final class SWQ_Multilingual_Relations {
 					else { $result = [ 'status' => 'skipped', 'reason' => 'Source is no longer an eligible Chinese object.' ]; }
 				}
 				elseif ( 'post' === $task['kind'] && ! current_user_can( 'publish_posts' ) ) { $result = new WP_Error( 'swq_auto_actor_forbidden', 'The recorded actor cannot publish articles.' ); }
-				elseif ( 'post' === $task['kind'] ) { $result = self::auto_post_step( $key, $task, $target, $entry ); }
-				else { $resolved = self::auto_resolve_terms( $key, $task, $target ); $result = is_wp_error( $resolved ) ? $resolved : [ 'status' => 'completed', 'target_id' => $resolved ]; }
+				elseif ( 'post' === $task['kind'] ) {
+					if ( $worked ) { return true; }
+					$result = self::auto_post_step( $key, $task, $target, $entry );
+					$worked = ! empty( $entry['job_id'] );
+				}
+				else {
+					$result = self::auto_term_step( $key, $task, $target, $entry, $worked );
+					if ( null === $result ) { return true; }
+				}
 			} catch ( Throwable $e ) { $result = new WP_Error( 'swq_auto_exception', 'Automatic translation raised an exception; inspect the native and API receipts.' ); }
 			finally { wp_set_current_user( $previous_user ); }
+			$deferred = false;
+			if ( 'post' === $task['kind'] && ( is_wp_error( $result ) || 'reused' === ( $result['status'] ?? '' ) ) ) {
+				// Retain unmet initial tag work before committing the article's terminal state.
+				try { $deferred = self::auto_record_unmet_initial_tags( $task, $target ); }
+				catch ( Throwable $e ) { $deferred = new WP_Error( 'swq_auto_tag_record_failed', 'Could not verify initial tag work.' ); }
+				if ( is_wp_error( $deferred ) ) { error_log( 'SWQ automatic initial tag work needs review: ' . $key ); return true; }
+			}
 			$task = self::option( $key, $task );
 			$task['targets'][$target] = is_wp_error( $result ) ? array_merge( $task['targets'][$target], [ 'status' => 'failed', 'error' => $result->get_error_code(), 'message' => $result->get_error_message() ] ) : $result;
 			$task['updated_at'] = gmdate( 'c' );
-			if ( ! self::put_option( $key, $task ) ) { error_log( 'SWQ automatic task state persistence failed: ' . $key ); }
-			return true;
+			if ( ! self::put_option( $key, $task ) ) { error_log( 'SWQ automatic task state persistence failed: ' . $key ); return true; }
+			$status = $task['targets'][$target]['status'];
+			if ( in_array( $status, [ 'pending', 'queued', 'enqueuing' ], true ) ) { return true; }
+			if ( $deferred ) { return true; }
 		}
 		return false;
 	}
@@ -1145,7 +1256,7 @@ final class SWQ_Multilingual_Relations {
 			} elseif ( $job && 1 === $job['succeeded'] ) { $entry['status'] = 'queued'; }
 			else {
 				if ( 'post' === $task['kind'] && pll_get_post( $task['source_id'], $target ) ) { return new WP_Error( 'swq_auto_partial_target', 'A target translation exists; review it before recovery.' ); }
-				$entry = [ 'status' => 'pending' ];
+				$entry = [ 'status' => 'pending' ] + array_intersect_key( $entry, [ 'work_started' => true ] );
 			}
 			unset( $entry['error'], $entry['message'] ); $entry['retry_confirmed'] = true;
 			$task['targets'][$target] = $entry;
@@ -1921,9 +2032,12 @@ add_filter( 'rest_endpoints', static function ( array $endpoints ): array {
 
 add_filter( 'cron_schedules', static function ( $schedules ) { $schedules['swq_ml_history_five_minutes'] = [ 'interval' => 300, 'display' => 'SWQ history coordinator' ]; return $schedules; } );
 add_action( 'swq_ml_history_tick', [ SWQ_Multilingual_Relations::class, 'history_tick' ], 10, 1 );
+add_action( 'pre_post_update', [ SWQ_Multilingual_Relations::class, 'auto_before_post_update' ], 10, 2 );
+add_action( 'transition_post_status', [ SWQ_Multilingual_Relations::class, 'auto_first_publication' ], 10, 3 );
 add_action( 'wp_after_insert_post', [ SWQ_Multilingual_Relations::class, 'auto_new_post' ], PHP_INT_MAX, 4 );
 add_action( 'created_term', [ SWQ_Multilingual_Relations::class, 'auto_new_term' ], PHP_INT_MAX, 3 );
 add_action( 'set_object_terms', [ SWQ_Multilingual_Relations::class, 'auto_added_tags' ], PHP_INT_MAX, 6 );
+add_action( 'shutdown', [ SWQ_Multilingual_Relations::class, 'auto_flush_unclaimed_tags' ] );
 
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
 	WP_CLI::add_command( 'swq multilingual auto', static function ( $args, $options ) {
