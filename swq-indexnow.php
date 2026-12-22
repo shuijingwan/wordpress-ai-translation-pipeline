@@ -11,6 +11,7 @@ final class SWQ_IndexNow {
 	const HOOK = 'swq_indexnow_submit_post';
 	const KEY_OPTION = 'swq_indexnow_config';
 	const RESULT_META = '_swq_indexnow_result';
+	const LEGACY_RESULT_META = '_swq_indexnow_legacy_result';
 	const ENDPOINT = 'https://api.indexnow.org/indexnow';
 
 	private static function public_post( WP_Post $post ): bool {
@@ -107,11 +108,29 @@ final class SWQ_IndexNow {
 		$robots = (string) get_post_meta( $post_id, '_yoast_wpseo_meta-robots-noindex', true );
 		if ( ( '' !== $canonical && $canonical !== $url ) || '1' === $robots || ( '2' !== $robots && class_exists( 'WPSEO_Options' ) && WPSEO_Options::get( 'noindex-post', false ) ) ) { return null; }
 		$terms = wp_get_object_terms( $post_id, array_values( array_filter( [ 'category', 'post_tag', 'series' ], 'taxonomy_exists' ) ), [ 'fields' => 'ids', 'orderby' => 'term_id', 'lang' => '' ] );
-		if ( is_wp_error( $terms ) ) { return null; }
+		if ( is_wp_error( $terms ) || ! is_array( $terms ) ) { return null; }
+		// The same taxonomy membership can be returned in different orders by queries and caches.
+		$terms = array_unique( array_map( 'intval', $terms ) );
+		sort( $terms, SORT_NUMERIC );
 		$fingerprint = hash( 'sha256', serialize( [ $language, $url, $post->post_title, $post->post_content, $post->post_excerpt, $post->post_date_gmt,
 			get_post_thumbnail_id( $post_id ), $terms, get_post_meta( $post_id, '_yoast_wpseo_title', true ), get_post_meta( $post_id, '_yoast_wpseo_metadesc', true ) ] ) );
 		$origin = $parts['scheme'] . '://' . $parts['host'] . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
 		return [ 'post_id' => $post_id, 'language' => $language, 'url' => $url, 'host' => strtolower( $parts['host'] ), 'origin' => $origin, 'fingerprint' => $fingerprint ];
+	}
+
+	/** Install only an independently proven equivalence for the exact original accepted receipt. */
+	public static function remember_legacy_receipt( int $id, array $receipt, string $fingerprint ): bool {
+		$status = $receipt['status'] ?? '';
+		$code = $receipt['http_status'] ?? 0;
+		$original = $receipt['fingerprint'] ?? '';
+		if ( ! ( ( 'submitted' === $status && 200 === $code ) || ( 'accepted' === $status && 202 === $code ) )
+			|| ! is_string( $original ) || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $original )
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $fingerprint ) || get_post_meta( $id, self::RESULT_META, true ) !== $receipt ) { return false; }
+		$equivalence = [ 'receipt' => $receipt, 'fingerprint' => $fingerprint ];
+		if ( metadata_exists( 'post', $id, self::LEGACY_RESULT_META ) ) {
+			return get_post_meta( $id, self::LEGACY_RESULT_META, true ) === $equivalence;
+		}
+		return (bool) add_post_meta( $id, self::LEGACY_RESULT_META, $equivalence, true );
 	}
 
 	private static function schedule( int $id, int $delay = 10 ): void {
@@ -146,6 +165,10 @@ final class SWQ_IndexNow {
 			if ( ! $item || ! get_option( self::KEY_OPTION, '' ) ) { return; }
 			$previous = get_post_meta( $id, self::RESULT_META, true );
 			$same = is_array( $previous ) && ( $previous['fingerprint'] ?? '' ) === $item['fingerprint'];
+			if ( ! $same && is_array( $previous ) ) {
+				$legacy = get_post_meta( $id, self::LEGACY_RESULT_META, true );
+				$same = is_array( $legacy ) && ( $legacy['receipt'] ?? null ) === $previous && ( $legacy['fingerprint'] ?? '' ) === $item['fingerprint'];
+			}
 			if ( $same && ( in_array( $previous['status'] ?? '', [ 'submitted', 'accepted', 'rejected' ], true ) || (int) ( $previous['attempts'] ?? 0 ) >= 2 ) ) { return; }
 			$key = self::key( $item['host'] );
 			if ( '' === $key ) {

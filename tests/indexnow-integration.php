@@ -49,6 +49,61 @@ wp_update_post( [ 'ID' => $id, 'post_title' => get_post_field( 'post_title', $id
 indexnow_dispatch( $id );
 check( $count + 1 === count( $submissions ), 'changed published Chinese article submitted once' );
 
+// Reconstruct a pre-fix receipt for a real translated article, with the same unordered term membership.
+$legacy_id = $published['ja-history'];
+$legacy_item = SWQ_IndexNow::candidate( $legacy_id );
+$legacy_post = get_post( $legacy_id );
+$taxonomies = array_values( array_filter( [ 'category', 'post_tag', 'series' ], 'taxonomy_exists' ) );
+$legacy_terms = wp_get_object_terms( $legacy_id, $taxonomies, [ 'fields' => 'ids', 'orderby' => 'term_id', 'lang' => '' ] );
+$canonical_terms = array_unique( array_map( 'intval', $legacy_terms ) );
+sort( $canonical_terms, SORT_NUMERIC );
+check( count( $canonical_terms ) > 1, 'real multilingual fixture has multiple terms' );
+$old_terms = array_reverse( $canonical_terms );
+$legacy_receipt = indexnow_result( $legacy_id );
+$legacy_receipt['fingerprint'] = hash( 'sha256', serialize( [ $legacy_item['language'], $legacy_item['url'], $legacy_post->post_title, $legacy_post->post_content,
+	$legacy_post->post_excerpt, $legacy_post->post_date_gmt, get_post_thumbnail_id( $legacy_id ), $old_terms,
+	get_post_meta( $legacy_id, '_yoast_wpseo_title', true ), get_post_meta( $legacy_id, '_yoast_wpseo_metadesc', true ) ] ) );
+$legacy_receipt['status'] = 'accepted';
+$legacy_receipt['http_status'] = 202;
+check( $legacy_receipt['fingerprint'] !== $legacy_item['fingerprint'], 'old unordered fingerprint reproduced' );
+update_post_meta( $legacy_id, SWQ_IndexNow::RESULT_META, $legacy_receipt );
+$stale = $legacy_receipt;
+$stale['time'] = '2000-01-01T00:00:00+00:00';
+check( ! SWQ_IndexNow::remember_legacy_receipt( $legacy_id, $stale, $legacy_item['fingerprint'] ), 'migration refuses a different receipt identity' );
+check( SWQ_IndexNow::remember_legacy_receipt( $legacy_id, $legacy_receipt, $legacy_item['fingerprint'] ), 'verified legacy equivalence recorded' );
+check( SWQ_IndexNow::remember_legacy_receipt( $legacy_id, $legacy_receipt, $legacy_item['fingerprint'] ), 'legacy migration is idempotent' );
+check( indexnow_result( $legacy_id ) === $legacy_receipt && get_post_meta( $legacy_id, SWQ_IndexNow::LEGACY_RESULT_META, true )['receipt'] === $legacy_receipt, 'original accepted receipt remains intact' );
+$base_count = count( $submissions );
+$vary_terms = static function ( $terms, $ids, $taxes, $args ) use ( $legacy_id, $canonical_terms ) {
+	if ( in_array( $legacy_id, $ids, true ) && 'ids' === ( $args['fields'] ?? '' ) && in_array( 'category', $taxes, true ) && in_array( 'post_tag', $taxes, true ) ) {
+		return array_merge( array_map( 'strval', array_reverse( $canonical_terms ) ), [ $canonical_terms[0], (string) $canonical_terms[1] ] );
+	}
+	return $terms;
+};
+add_filter( 'get_object_terms', $vary_terms, PHP_INT_MAX, 4 );
+check( SWQ_IndexNow::candidate( $legacy_id )['fingerprint'] === $legacy_item['fingerprint'], 'different order, numeric strings and duplicates produce identical fingerprint' );
+SWQ_IndexNow::deliver( $legacy_id );
+remove_filter( 'get_object_terms', $vary_terms, PHP_INT_MAX );
+check( count( $submissions ) === $base_count && indexnow_result( $legacy_id ) === $legacy_receipt, 'equivalent real-content receipt suppressed without replacing evidence' );
+
+$legacy_tag = good( wp_insert_term( "$prefix IndexNow fingerprint term", 'post_tag' ), 'distinct fixture term' )['term_id'];
+pll_set_term_language( $legacy_tag, 'ja' );
+good( wp_add_object_terms( $legacy_id, [ $legacy_tag ], 'post_tag' ), 'actual term addition' );
+check( SWQ_IndexNow::candidate( $legacy_id )['fingerprint'] !== $legacy_item['fingerprint'], 'real term addition changes fingerprint' );
+wp_update_post( [ 'ID' => $legacy_id, 'post_title' => get_post_field( 'post_title', $legacy_id, 'raw' ) ] );
+indexnow_dispatch( $legacy_id );
+check( count( $submissions ) === $base_count + 1, 'legacy equivalence does not suppress a real term addition' );
+good( wp_remove_object_terms( $legacy_id, [ $legacy_tag ], 'post_tag' ), 'actual term removal' );
+check( SWQ_IndexNow::candidate( $legacy_id )['fingerprint'] === $legacy_item['fingerprint'], 'removing term restores original set fingerprint' );
+wp_update_post( [ 'ID' => $legacy_id, 'post_title' => get_post_field( 'post_title', $legacy_id, 'raw' ) ] );
+indexnow_dispatch( $legacy_id );
+check( count( $submissions ) === $base_count + 2, 'old equivalence never suppresses return to the old content after a new submission' );
+wp_update_post( wp_slash( [ 'ID' => $legacy_id, 'post_content' => get_post_field( 'post_content', $legacy_id, 'raw' ) . "\n<!-- wp:paragraph --><p>IndexNow fingerprint update</p><!-- /wp:paragraph -->" ] ) );
+indexnow_dispatch( $legacy_id );
+check( count( $submissions ) === $base_count + 3, 'real article body change submitted once' );
+check( get_post_meta( $legacy_id, SWQ_IndexNow::LEGACY_RESULT_META, true )['receipt'] === $legacy_receipt, 'original legacy receipt kept after later genuine submissions' );
+echo 'IndexNow context fixture IDs ' . wp_json_encode( [ 'zh' => $published['zh-manual'], 'en' => $published['en-auto'], 'ja' => $legacy_id, 'de' => $published['de-auto'] ] ) . "\n";
+
 update_option( 'slytranslate_new_post', '0' );
 $draft = source_post( 'indexnow-draft' );
 $count = count( $submissions );
