@@ -115,9 +115,7 @@ add_filter( 'pre_http_request', static function ( $pre, $args, $url ) use ( &$re
 		}
 		if ( 'bad-body' === $mode && str_contains( $source, 'SWQTRANSLATIONTAILGUARDEND' ) ) {
 			$output = str_replace( 'tag=affiliate', 'tag=wrong', $output );
-		}
-		if ( 'url-boundary' === $mode && str_contains( $source, 'SWQTRANSLATIONTAILGUARDEND' ) ) {
-			$output = str_replace( 'https://example.test/boundary', ' https://example.test/boundary', $output );
+			$output = preg_replace( '/SWQURL\d{6}END/', 'https://example.test/docs?tag=wrong', $output, 1 );
 		}
 		$body = [ 'id' => 'fixture-completion', 'object' => 'chat.completion', 'created' => time(), 'model' => $model,
 			'choices' => [ [ 'index' => 0, 'message' => [ 'role' => 'assistant', 'content' => '<slytranslate-output>' . $output . '</slytranslate-output>' ], 'finish_reason' => 'length' === $mode ? 'length' : 'stop' ] ],
@@ -149,7 +147,8 @@ $series_group = term( "$prefix 技术系列分组", 'series_group' );
 good( wp_set_object_terms( orgseries_group_id( $series ), [ $series_group ], 'series_group' ), 'assign actual PublishPress series category' );
 $body = '<!-- wp:heading --><h2>缓存配置说明</h2><!-- /wp:heading -->' . "\n"
 	. '<!-- wp:group --><div class="wp-block-group"><!-- wp:paragraph --><p>查看文档 <a href="https://example.test/docs?tag=affiliate&amp;utm_source=existing">查看文档</a> <code>curl --retry 0</code></p><!-- /wp:paragraph --><!-- wp:code --><pre class="wp-block-code"><code>echo "中文";</code></pre><!-- /wp:code --></div><!-- /wp:group -->' . "\n"
-	. '<!-- wp:paragraph --><p>执行命令 [gallery ids="1,2"]</p><!-- /wp:paragraph -->';
+	. '<!-- wp:paragraph --><p>执行命令 [gallery ids="1,2"]</p><!-- /wp:paragraph -->' . "\n"
+	. '<!-- wp:paragraph --><p>查看文档 https://example.test/visible?tag=original&amp;order=2</p><!-- /wp:paragraph -->';
 function source_post( string $suffix, bool $media = false ): int {
 	global $prefix, $body, $leaf, $tag, $series, $series_group;
 	$id = good( wp_insert_post( wp_slash( [ 'post_title' => "$prefix $suffix 技术文章标题", 'post_excerpt' => '文章摘要说明', 'post_content' => $body, 'post_status' => 'draft', 'post_type' => 'post', 'post_author' => 1 ] ), true ), 'source post' );
@@ -211,6 +210,7 @@ foreach ( [ 'en' => $en, 'ja' => $ja, 'de' => $de ] as $lang => $id ) {
 	$content = get_post_field( 'post_content', $id, 'raw' );
 	check( str_contains( $content, 'tag=affiliate&amp;utm_source=chatgpt.com' ) && str_contains( $content, 'curl --retry 0' ) && str_contains( $content, 'echo "中文";' ) && str_contains( $content, '[gallery ids="1,2"]' ), "$lang exact affiliate URL, inline code, block code, shortcode" );
 	check( str_contains( $content, $translations['缓存配置说明'][$lang] ) && str_contains( get_post_field( 'post_excerpt', $id ), $translations['文章摘要说明'][$lang] ), "$lang body and excerpt translated" );
+	check( str_contains( $content, 'https://example.test/visible?tag=original&amp;order=2' ) && ! str_contains( $content, 'SWQURL' ), "$lang visible URI restored byte-for-byte" );
 	check( get_post_meta( $id, '_yoast_wpseo_title', true ) === $translations['搜索标题'][$lang] && get_post_meta( $id, '_yoast_wpseo_metadesc', true ) === $translations['搜索摘要'][$lang], "$lang SEO fields translated" );
 	foreach ( [ 'category' => $leaf, 'post_tag' => $tag, 'series' => $series ] as $taxonomy => $term_id ) {
 		$mapped = pll_get_term( $term_id, $lang );
@@ -399,10 +399,10 @@ $meta_source = source_post( 'extended-meta' );
 $long_meta = str_repeat( '缓存配置说明。', 60 );
 update_post_meta( $meta_source, 'swq_fixture_long_meta', $long_meta );
 update_post_meta( $meta_source, '_yoast_wpseo_linkdex', '99' );
-update_post_meta( $meta_source, 'slim_seo', [ 'title' => '搜索标题', 'description' => '搜索摘要', 'canonical' => 'https://example.test/?tag=affiliate' ] );
+update_post_meta( $meta_source, 'slim_seo', [ 'title' => '搜索标题', 'description' => '搜索摘要 https://example.test/meta?aff=123&x=2', 'canonical' => 'https://example.test/?tag=affiliate' ] );
 $meta_target = article( rest( 'translate-content', [ 'post_id' => $meta_source, 'target_language' => 'ja' ] ), 'extended meta article' );
 check( get_post_meta( $meta_target, 'swq_fixture_long_meta', true ) === str_repeat( 'キャッシュ設定の説明。', 60 ), 'long configured text meta no longer silently omitted by native client preparation' );
-check( get_post_meta( $meta_target, 'slim_seo', true ) === [ 'title' => '検索タイトル', 'description' => '検索用の概要', 'canonical' => 'https://example.test/?tag=affiliate' ], 'native structured SEO rules translate only specified keys and preserve URL and array structure' );
+check( get_post_meta( $meta_target, 'slim_seo', true ) === [ 'title' => '検索タイトル', 'description' => '検索用の概要 https://example.test/meta?aff=123&x=2', 'canonical' => 'https://example.test/?tag=affiliate' ], 'native structured SEO rules translate only specified keys and preserve URL tokens and array structure' );
 // Yoast 29.1 sanitizes the empty score to its registered zero/default value.
 check( in_array( get_post_meta( $meta_target, '_yoast_wpseo_linkdex', true ), [ '', '0' ], true ) && '99' === get_post_meta( $meta_source, '_yoast_wpseo_linkdex', true ), 'native SEO score clear policy retained' );
 $client_bulk = good( wp_get_ability( 'ai-translate/prepare-client-translation-bulk' )->execute( [ 'post_ids' => [ $meta_source ], 'target_language' => 'de' ] ), 'client bulk prepare' );
@@ -419,8 +419,8 @@ foreach ( [ 'glm-5.3' => 'en', 'fixture-chat' => 'de' ] as $model => $lang ) { a
 
 // P5: identity-preserving bulk taxonomy fields use one recorded verified Sol request.
 $before_batch = count( $requests );
-$batch = good( SWQ_AI_Translation_Pipeline::translate_term_units( [ [ 'id' => '1:name', 'text' => '输入法配置', 'field' => 'name' ], [ 'id' => '2:name', 'text' => 'Ubuntu', 'field' => 'name' ], [ 'id' => '3:description', 'text' => '缓存配置说明', 'field' => 'description' ] ], 'ja', 'zh', [ 'model_slug' => 'gpt-6.2-sol' ] ), 'P5 term batch' );
-check( count( $requests ) === $before_batch + 1 && ! $batch['errors'] && $batch['translations'] === [ '1:name' => '入力メソッドの設定', '2:name' => 'Ubuntu', '3:description' => 'キャッシュ設定の説明' ], 'one exact-identity xhigh term batch preserves proper names and independently validates fields' );
+$batch = good( SWQ_AI_Translation_Pipeline::translate_term_units( [ [ 'id' => '1:name', 'text' => '输入法配置', 'field' => 'name' ], [ 'id' => '2:name', 'text' => 'Ubuntu', 'field' => 'name' ], [ 'id' => '3:description', 'text' => '缓存配置说明 https://example.test/first?x=1&aff=12', 'field' => 'description' ], [ 'id' => '4:description', 'text' => '查看文档 https://example.test/second#fragment', 'field' => 'description' ] ], 'ja', 'zh', [ 'model_slug' => 'gpt-6.2-sol' ] ), 'P5 term batch' );
+check( count( $requests ) === $before_batch + 1 && ! $batch['errors'] && $batch['translations'] === [ '1:name' => '入力メソッドの設定', '2:name' => 'Ubuntu', '3:description' => 'キャッシュ設定の説明 https://example.test/first?x=1&aff=12', '4:description' => 'ドキュメントを確認する https://example.test/second#fragment' ], 'one exact-identity xhigh term batch preserves names and separate URI token maps' );
 $mode = 'bad-term-batch';
 $invalid_batch = good( SWQ_AI_Translation_Pipeline::translate_term_units( [ [ 'id' => '1:name', 'text' => '输入法配置', 'field' => 'name' ] ], 'ja', 'zh', [ 'model_slug' => 'gpt-6.2-sol' ] ), 'rejected P5 term batch' );
 $mode = 'ok';
@@ -445,6 +445,9 @@ check( false !== $earlier_position && ( $history['post_ids'][$earlier_position +
 $sol = array_filter( $requests, static fn( $r ) => SOL_BASE . '/chat/completions' === $r['url'] );
 check( count( $sol ) > 30 && ! array_filter( $sol, static fn( $r ) => 'gpt-6.2-sol' !== $r['model'] || 'xhigh' !== $r['effort'] || 128000 !== $r['max'] || $r['timeout'] < 600 || false !== $r['stream'] || 0 !== $r['redirection'] || [ 'model', 'messages', 'reasoning_effort', 'max_completion_tokens', 'stream' ] !== $r['keys'] ), 'every actual Sol wire request uses exact model/xhigh/128000/600s/nonstreaming/no redirect' );
 check( ! array_filter( $requests, static fn( $r ) => 'gpt-6.2-sol' !== $r['model'] && 'xhigh' === $r['effort'] ), 'other providers never receive xhigh' );
+foreach ( [ 'gpt-6.2-sol', 'glm-5.3', 'fixture-chat' ] as $provider ) {
+	check( (bool) array_filter( $requests, static fn( $r ) => $provider === $r['model'] && str_contains( $r['source'], 'SWQURL' ) && str_contains( $r['prompt'], 'each represent one exact original URI' ) && ! str_contains( $r['source'], 'https://example.test/visible?tag=original' ) ), "$provider uses the same URL protection on actual model-visible body" );
+}
 $ja_requests = array_filter( $sol, static fn( $r ) => 'ja' === $r['target'] );
 check( ! array_filter( $ja_requests, static fn( $r ) => str_contains( $r['prompt'], 'publication-ready English' ) || str_contains( $r['prompt'], '70–115 English characters' ) || str_contains( $r['prompt'], '完整的英文译文正文' ) ), 'Japanese prompts contain no English-only writing policy' );
 check( (bool) array_filter( $ja_requests, static fn( $r ) => str_contains( $r['prompt'], 'JAPANESE ARTICLE' ) ), 'Japanese body writing policy is present in actual request' );

@@ -37,23 +37,20 @@ foreach ( array_slice( $argv, 1 ) as $path ) {
 	$raw = $receipt['response']['choices'][0]['message']['content'];
 	$target = $receipt['target'] ?? 'ja';
 	$p = $invoke( 'protect_content', $source, false, $target );
-	$tail = $invoke( 'remove_translation_tail_guard', $invoke( 'unwrap_model_output', $raw ) );
-	diagnostic_check( 'present' === $tail['translation_tail_guard_status'], "$id response tail guard" );
-	$tokens = ( new ReflectionClass( SWQ_AI_Translation_Pipeline::class ) )->getConstant( 'PROTECTED_TOKEN_REGEX' );
-	preg_match_all( $tokens, $p['payload'], $expected );
-	$out = $invoke( 'normalize_unique_protected_tokens', $tail['translated'], $expected[0] );
-	$out = $invoke( 'recover_uniquely_located_missing_token', $out, $p['payload'], $expected[0] );
-	$out = $invoke( 'repair_uniquely_misnumbered_adjacent_token', $out, $expected[0] );
-	diagnostic_check( true === $invoke( 'validate_protected_tokens', $out, $expected[0], $p['payload'], $p['map'], $raw )
-		&& true === $invoke( 'validate_paragraph_runs', $out, $p['paragraph_runs'] )
-		&& true === $invoke( 'validate_plaintext_regions', $out, $p['plain_regions'] )
-		&& true === $invoke( 'validate_markup', $p['payload'], $out ), "$id actual preceding strict validators" );
-	$error = $invoke( 'validate_exact_urls', $p['payload'], $out );
-	diagnostic_check( is_wp_error( $error ) && 'swq_openai_url_drift' === $error->get_error_code(), "$id real URL failure reproduced" );
-	$diagnostic = $invoke( 'history_url_diagnosis', $source, $p, $out, $target );
-	$lines = implode( "\n", $diagnostic['lines'] );
-	echo "ID $id\n$lines\n";
-	diagnostic_check( str_contains( $lines, '离线验证：' ), "$id concrete verified remediation" );
+	if ( is_wp_error( $p ) ) {
+		diagnostic_check( 'swq_url_source_boundary_ambiguous' === $p->get_error_code(), "$id historical source preflight" );
+		$diagnostic = $p->get_error_data()['history_diagnosis'];
+		$lines = implode( "\n", $diagnostic['lines'] );
+		diagnostic_check( str_contains( $lines, '人工确认' ) && ! str_contains( $lines, '离线验证：' ), "$id source evidence without guessed correction" );
+	} else {
+		// The old paid body is bound to its old request identity. Never treat it as
+		// a new tokenized response or diagnose it as a source defect.
+		$tail = $invoke( 'remove_translation_tail_guard', $invoke( 'unwrap_model_output', $raw ) );
+		diagnostic_check( 'present' === $tail['translation_tail_guard_status'], "$id response tail guard" );
+		$diagnostic = $invoke( 'history_url_diagnosis', $source, $p, $tail['translated'], $target );
+		$lines = implode( "\n", $diagnostic['lines'] );
+		diagnostic_check( ! str_contains( $lines, '人工确认：' ) && ! str_contains( $lines, '人工修改：' ), "$id old response cannot justify source edits" );
+	}
 	diagnostic_check( $diagnostic['body_sha256'] === hash( 'sha256', $source ) && ! str_contains( $lines, $raw ), "$id diagnosis identity, no entire response" );
 }
 
@@ -70,7 +67,17 @@ foreach ( [
 ] as $index => [ $source, $response ] ) {
 	$content = '<!-- wp:paragraph --><p>' . $source . '</p><!-- /wp:paragraph -->';
 	$p = $invoke( 'protect_content', $content, false, 'ja' );
-	$output = str_replace( $source, $response, $p['payload'] );
+	if ( is_wp_error( $p ) ) {
+		diagnostic_check( 'swq_url_source_boundary_ambiguous' === $p->get_error_code(), 'ambiguous source preflight case ' . ( $index + 1 ) );
+		continue;
+	}
+	$url_map = array_filter( $p['map'], static fn( $key ) => str_starts_with( $key, 'SWQURL' ), ARRAY_FILTER_USE_KEY );
+	$output = $p['payload'];
+	if ( $url_map ) {
+		$output = str_replace( array_key_first( $url_map ), $response, $output );
+	} else {
+		$output = str_replace( $source, $response, $output );
+	}
 	$diagnosis = $invoke( 'history_url_diagnosis', $content, $p, $output, 'ja' );
 	$lines = implode( "\n", $diagnosis['lines'] );
 	diagnostic_check( ! str_contains( $lines, '人工修改：' ), 'unknown or model drift case ' . ( $index + 1 ) );

@@ -236,16 +236,16 @@ namespace {
 					$content = str_replace( 'ids="1,2"', 'ids="3,4"', $content );
 					break;
 				case 'url-injection':
-					$content = str_replace( 'ref=affiliate', 'ref=affiliate&amp;utm_source=chatgpt.com', $content );
+					$content = $is_body ? str_replace( 'ref=affiliate', 'ref=affiliate&amp;utm_source=chatgpt.com', $content ) : preg_replace( '/SWQURL\d{6}END/', 'https://example.test/docs?ref=affiliate&amp;utm_source=chatgpt.com', $content, 1 );
 					break;
 				case 'url-removal':
 					$content = str_replace( '?ref=affiliate&amp;utm_source=existing', '', $content );
 					break;
 				case 'plaintext-url':
-					$content = str_replace( 'https://example.test/plain?tag=original', 'https://example.test/plain?tag=other', $content );
+					$content = preg_replace( '/(SWQPLAINSTART\d{6}END[^<]*?)SWQURL\d{6}END/s', '$1https://example.test/plain?tag=other', $content, 1 );
 					break;
 				case 'visible-url':
-					$content = str_replace( 'https://example.test/visible?tag=original', 'https://example.test/visible?tag=other', $content );
+					$content = preg_replace( '/SWQURL\d{6}END/', 'https://example.test/visible?tag=other', $content, 1 );
 					break;
 				case 'reasoning-only':
 					$content = '';

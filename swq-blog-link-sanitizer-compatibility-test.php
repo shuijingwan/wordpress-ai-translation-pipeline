@@ -80,7 +80,14 @@ function wp_insert_post( array $data ) {
 	$GLOBALS['fixture_posts'][ $id ] = wp_unslash( $filtered );
 	return $id;
 }
-function wp_update_post( array $data ) { return wp_insert_post( $data ); }
+function wp_update_post( array $data, bool $wp_error = false ) {
+	global $wpdb;
+	// The current persistence guard uses native wp_update_post(), so exercise
+	// both native failure and a mismatched saved body at that actual boundary.
+	if ( 'failure' === $wpdb->mode ) { return $wp_error ? new WP_Error( 'fixture_database_failure' ) : 0; }
+	if ( 'mismatch' === $wpdb->mode ) { return $data['ID']; }
+	return wp_insert_post( $data );
+}
 
 final class LinkSanitizerFixtureDb {
 	public string $posts = 'fixture_posts';

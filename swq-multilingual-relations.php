@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.21.4
+ * Version: 2026.12.22.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -898,6 +898,7 @@ final class SWQ_Multilingual_Relations {
 		$diagnosis = [];
 		$explanations = [
 			'swq_openai_url_drift' => '原文 URL 或查询参数的完整性校验失败。',
+			'swq_url_source_boundary_ambiguous' => '原文 URI 边界不明确，翻译前安全阻断。',
 			'swq_openai_markup_drift' => '原文 HTML 或短代码结构校验失败。',
 			'swq_full_article_token_validation_failed' => '受保护内容标记的完整性校验失败。',
 			'swq_openai_tail_guard_invalid' => '模型未返回完整的正文结束标记。',
@@ -928,7 +929,7 @@ final class SWQ_Multilingual_Relations {
 				} elseif ( 'swq_field_translation_failed' === $native && preg_match( '/\breason=([a-z0-9_]{1,100})\./D', $result['error'] ?? '', $match ) ) {
 					$detail = ' 校验原因代码：' . $match[1] . '。';
 				}
-				if ( 'swq_openai_url_drift' === $native ) {
+				if ( in_array( $native, [ 'swq_openai_url_drift', 'swq_url_source_boundary_ambiguous' ], true ) ) {
 					$diagnosis = $result['history_diagnosis'] ?? [];
 				}
 				break;
