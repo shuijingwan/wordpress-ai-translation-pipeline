@@ -1618,17 +1618,51 @@ final class SWQ_Multilingual_Relations {
 		if ( function_exists( 'polylang_w3tc_cache_compat_multilingual_invalidation' ) ) { polylang_w3tc_cache_compat_multilingual_invalidation(); }
 		if ( function_exists( 'polylang_w3tc_cache_compat_deferred_configuration_groups' ) ) { polylang_w3tc_cache_compat_deferred_configuration_groups(); }
 		$url = get_permalink( $target_id );
-		if ( ! is_string( $url ) || wp_parse_url( $url, PHP_URL_HOST ) !== wp_parse_url( pll_home_url( $target ), PHP_URL_HOST ) ) { return new WP_Error( 'history_permalink', 'Published permalink is not on the target language domain.' ); }
+		$verified = self::verify_published_url( $url, $target );
+		if ( is_wp_error( $verified ) ) { return $verified; }
+		return [ 'source_id' => $id, 'target_id' => $target_id, 'url' => $url, 'date' => $final->post_date, 'date_gmt' => $final->post_date_gmt, 'body_sha256' => hash( 'sha256', $final->post_content ), 'series_parts' => $series_parts, 'verified_at' => gmdate( 'c' ) ];
+	}
+
+	/** P6 and P7 verify publication at the local HTTPS origin independently of CDN reachability. */
+	private static function verify_published_url( $url, string $target ) {
+		$home = in_array( $target, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ? wp_parse_url( pll_home_url( $target ) ) : false;
+		$parts = is_string( $url ) ? wp_parse_url( $url ) : false;
+		if ( empty( $parts['host'] ) || empty( $home['host'] ) || ! in_array( $parts['scheme'] ?? '', [ 'http', 'https' ], true ) || $parts['scheme'] !== ( $home['scheme'] ?? '' ) || 0 !== strcasecmp( $parts['host'], $home['host'] ) || ( $parts['port'] ?? null ) !== ( $home['port'] ?? null ) || isset( $parts['user'] ) || isset( $parts['pass'] ) || isset( $parts['fragment'] ) ) {
+			return new WP_Error( 'history_permalink', 'Published permalink is not on the target language origin.' );
+		}
 		// A published post may be resumed after an interrupted public verification without regenerating it.
-		$response = wp_remote_get( $url, [ 'timeout' => 20, 'redirection' => 0, 'limit_response_size' => 262144 ] );
-		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return new WP_Error( 'history_public_http', 'Public verification did not return HTTP 200.' ); }
+		$args = [ 'timeout' => 20, 'redirection' => 0, 'limit_response_size' => 262144, 'sslverify' => true ];
+		if ( 'https' === $parts['scheme'] ) {
+			if ( ! defined( 'CURLOPT_RESOLVE' ) || ! WpOrg\Requests\Transport\Curl::test( [ 'ssl' => true ] ) ) { return new WP_Error( 'history_public_http', 'HTTPS origin verification requires the cURL transport.' ); }
+			// Match this request instance as well as its URL, even if another HTTP request runs inside a hook.
+			$marker = new stdClass();
+			$args['swq_publication_origin'] = $marker;
+			$resolved = false;
+			$resolve = static function ( $handle, $request, $request_url ) use ( $url, $parts, $marker, &$resolved ) {
+				if ( $request_url !== $url || ( $request['swq_publication_origin'] ?? null ) !== $marker || 'GET' !== ( $request['method'] ?? '' ) ) { return; }
+				$resolved = curl_setopt_array( $handle, [
+					CURLOPT_RESOLVE => [ $parts['host'] . ':' . ( $parts['port'] ?? 443 ) . ':127.0.0.1' ],
+					CURLOPT_PROXY => '',
+					CURLOPT_SSL_VERIFYPEER => true,
+					CURLOPT_SSL_VERIFYHOST => 2,
+				] );
+				if ( ! $resolved ) { throw new WpOrg\Requests\Exception( 'Could not bind publication verification to the HTTPS origin.', 'swq_origin_resolve' ); }
+			};
+			add_action( 'http_api_curl', $resolve, PHP_INT_MAX, 3 );
+			try { $response = wp_remote_get( $url, $args ); }
+			finally { remove_action( 'http_api_curl', $resolve, PHP_INT_MAX ); }
+			if ( ! $resolved ) { return new WP_Error( 'history_public_http', 'HTTPS origin verification did not use the required connection.' ); }
+		} else {
+			$response = wp_remote_get( $url, $args );
+		}
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return new WP_Error( 'history_public_http', 'Publication origin verification did not return HTTP 200.' ); }
 		$tags = new WP_HTML_Tag_Processor( wp_remote_retrieve_body( $response ) );
 		$canonical = '';
 		while ( $tags->next_tag( [ 'tag_name' => 'LINK' ] ) ) {
 			if ( 'canonical' === $tags->get_attribute( 'rel' ) ) { $canonical = (string) $tags->get_attribute( 'href' ); break; }
 		}
 		if ( $canonical !== $url ) { return new WP_Error( 'history_public_canonical', 'Public canonical URL differs from the published permalink.' ); }
-		return [ 'source_id' => $id, 'target_id' => $target_id, 'url' => $url, 'date' => $final->post_date, 'date_gmt' => $final->post_date_gmt, 'body_sha256' => hash( 'sha256', $final->post_content ), 'series_parts' => $series_parts, 'verified_at' => gmdate( 'c' ) ];
+		return true;
 	}
 
 	/** A preview is based only on a confirmed exact target-language name collision. */

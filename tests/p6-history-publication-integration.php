@@ -17,13 +17,20 @@ foreach (['p6-first','p6-second','p6-third','p6-fourth'] as $label) {
 }
 // Limit the integration scope to our isolated controlled posts; actual WP queries and groups remain real.
 add_action('pre_get_posts',static function($query)use($ids){if($query->get('lang')==='zh'&&$query->get('fields')==='ids'&&$query->get('post_type')==='post'&&$query->get('post_status')==='publish'&&is_array($query->get('orderby')))$query->set('post__in',$ids);});
-add_filter('pre_http_request',static function($pre,$args,$url){if(wp_parse_url($url,PHP_URL_HOST)==='ja.swq-p0.test'&&'GET'===($args['method']??'GET'))return ['headers'=>[],'body'=>'<html lang="ja"><head><link rel="canonical" href="'.esc_attr($url).'"></head></html>','response'=>['code'=>200,'message'=>'OK'],'cookies'=>[],'filename'=>null];return $pre;},PHP_INT_MAX,3);
+$publication_available = false;
+add_filter('pre_http_request',static function($pre,$args,$url)use(&$publication_available){if(wp_parse_url($url,PHP_URL_HOST)==='ja.swq-p0.test'&&'GET'===($args['method']??'GET'))return $publication_available ? ['headers'=>[],'body'=>'<html lang="ja"><head><link rel="canonical" href="'.esc_attr($url).'"></head></html>','response'=>['code'=>200,'message'=>'OK'],'cookies'=>[],'filename'=>null] : new WP_Error('http_request_failed','Simulated origin connection failure');return $pre;},PHP_INT_MAX,3);
 $plan=good(SWQ_Multilingual_Relations::history_preview($target,0),'full immutable history preview');
 check($plan['post_ids']===$ids,'complete ordered fixture scope');
 $run=good(SWQ_Multilingual_Relations::history_run_start($target,$plan['id']),'start durable history run');
 check($run['status']==='running'&&$run['next_source']===$ids[0]&&$run['native_job']['total']===1,'native single-item job, strict source order');
 function p6_run_item($target,$id){$run=SWQ_Multilingual_Relations::history_run_status($target);$args=[$run['job_id'],$id];$time=wp_next_scheduled(SlyTranslate\TranslationQueue::WORKER_HOOK,$args);check((bool)$time,'real native cron event');wp_unschedule_event($time,SlyTranslate\TranslationQueue::WORKER_HOOK,$args);do_action(SlyTranslate\TranslationQueue::WORKER_HOOK,...$args);return SWQ_Multilingual_Relations::history_run_status($target);}
 $run=p6_run_item($target,$ids[0]);
+$first=pll_get_post($ids[0],$target);
+check($run['status']==='blocked'&&$run['cursor']===0&&$run['error']['code']==='history_public_http'&&get_post_status($first)==='publish','origin failure blocks after publishing the successfully translated article');
+$original_job=$run['job_id'];$original_native=SlyTranslate\TranslationQueue::get_job_status($original_job);$original_body=get_post_field('post_content',$first,'raw');$n=count($requests);
+$publication_available=true;
+$run=good(SWQ_Multilingual_Relations::history_run_control($target,'resume'),'resume failed publication verification from saved job');
+check(count($requests)===$n&&$run['last_published']['target_id']===$first&&pll_get_post($ids[0],$target)===$first&&get_post_field('post_content',$first,'raw')===$original_body&&SlyTranslate\TranslationQueue::get_job_status($original_job)===$original_native,'publication-only recovery reuses successful native receipt and article without another model request');
 if($run['status']!=='running')throw new RuntimeException('P6 first source blocked: '.json_encode($run));
 check($run['cursor']===1&&$run['next_source']===$ids[1]&&$run['last_published']['source_id']===$ids[0],'first verified publication precedes second job');
 $first=pll_get_post($ids[0],$target);check(get_post_status($first)==='publish'&&get_post_field('post_date_gmt',$first,'raw')===get_post_field('post_date_gmt',$ids[0],'raw'),'native publication and original date');

@@ -21,3 +21,11 @@ P6-B 复用 P5 的日期/ID 顺序预览与正式 SlyTranslate 队列。`history
 ## P6 首批实测外部缓存收敛
 
 首篇真实生产发布后 Origin 三语 hreflang 完整，实际现有中英文 CDN 缓存仍输出发布前双语关系。现有 W3TC 正常按正式接口完成源站精准失效；外部缓存通过既有已授权 EdgeOne/Cloudflare 正式精确 URL 客户端完成。生产直连 Cloudflare 区域身份与权限验证通过。`tools/history-cdn-manifest.php` 仅从当前正式历史发布日志投影实际仍为公开的完整语言组 URL；`tools/history-cdn-purge.py` 复用已验证的既有 provider client 模块、具体 URL、有限批次和持久化回执，不保存认证头或输出认证信息。具体 CDN 维护使用当前生产已确认的域名/provider 归属。`tools/history-cron-wrapper.sh` 在原有五分钟 flock CLI Cron 中顺序执行原生 WordPress Cron 与本轮待清理公开文章 URL，不另建服务或定时任务；完整发布与缓存记录成功后写入完成标识。实际前两篇 6 个具体 URL 取得两家 provider 正式清理成功，Origin/CDN 三语言合计 12/12 实际 HTTP200、canonical 和 hreflang 全部正常。上述脚本生产身份、原 crontab 备份和运行记录位于服务器私有 P6 目录。
+
+## P6/P7 共享 HTTPS 源站发布验收（2026-12-22）
+
+中文 ID 628 的日语译文 ID 28667 已正式发布，原生任务成功，源文及目标正文、标题、摘要身份均与原回执一致。阿里云访问 Cloudflare 路径发生 HTTPS 连接超时，保持正式域名及 TLS 校验直接连接本机源站可以取得 HTTP 200 和正确 Canonical。共享 `history_publish()` 同时服务 P6 历史任务和 P7 自动发布。
+
+正式 `verify_published_url()` 核对 Polylang 当前已注册语言的正式 origin（scheme、host、port），对自有 HTTPS 发布验收调用 WordPress HTTP API，并通过请求实例专属的 `http_api_curl` 和 `CURLOPT_RESOLVE` 连接 `127.0.0.1`。继续使用正式 URL、Host、TLS SNI、有效证书校验、零重定向、20 秒超时、262144 字节响应上限及 HTTP 200 / Canonical 精确校验。每次请求结束后及时移除临时 hook。普通 HTTP 开发 fixture 延续原请求方式。源站成功后原共享发布流程继续持久化结果及处理精确 CDN 失效，外部可达性属于独立的 CDN 运行验收。源站连接、TLS、非 200 或 Canonical 不一致仍进入现有阻断及恢复处理，继续使用原错误代码与 P9 通知。
+
+真实本地 TLS 回环服务器和 WordPress 隔离测试：`python3 tests/p6-public-origin-integration.py <PHP命令完整路径> <隔离WordPress路径>`。专项覆盖四语言正式域名、Host/SNI、TLS、响应异常、临时请求 hook 清理及嵌套普通请求隔离。`tests/p6-history-publication-integration.php` 与 `tests/p7-automation-integration.php` 验证已经发布的成功译文遇到访问验收失败后，正式恢复复用同一文章及原生回执。生产 P6 的已发布译文可在身份与源站验收通过后通过原 `history-run resume --target=ja` 恢复。本次生产交付前后的实际状态及请求证据保存于 `tmp/p6-origin-public-verification/`。
