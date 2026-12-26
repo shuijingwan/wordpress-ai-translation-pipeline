@@ -39,6 +39,34 @@ $token = array_key_first( $map );
 $check( $invoke( 'restore_checked_urls', 'See' . $token . 'here', $map ) === 'See https://example.test/a here', 'separate adjoining Latin prose' );
 $check( is_wp_error( $invoke( 'restore_checked_urls', '参照' . $token . '）/path', $map ) ), 'ambiguous translated suffix remains blocked' );
 
+// The model can introduce prose inside parentheses without changing the URL.
+$iri = 'https://example.test/動画/資料.mp4';
+$urls = [];
+$source = '（' . $iri . '）と（www.example.test）';
+$payload = ( new ReflectionMethod( SWQ_AI_Translation_Pipeline::class, 'protect_urls' ) )->invokeArgs( null, [ $source, &$urls ] );
+$check( ! is_wp_error( $payload ) && array_values( $urls ) === [ $iri, 'www.example.test' ], 'paired source URLs' );
+[ $first, $second ] = array_keys( $urls );
+$translated = '（アクセス先：' . $first . '）。次に（ここでは ' . $second . '）を選択。';
+$check( $invoke( 'validate_exact_urls', $payload, $translated ) === true, 'translated token identity' );
+$restored = $invoke( 'restore_checked_urls', $translated, $urls );
+$check( $restored === '（アクセス先：「' . $iri . '」）。次に（ここでは 「www.example.test」）を選択。', 'delimit only the two URLs' );
+$check( $invoke( 'validate_exact_urls', $source, $restored ) === true, 'exact reconstructed URL list' );
+$check( $invoke( 'restore_checked_urls', $payload, $urls ) === $source, 'preserve already clear boundaries' );
+foreach ( [
+	'（参照：' . $first . '）/path',
+	'（参照：' . $first . '）?x=1',
+	'（参照：' . $first . '）#anchor',
+	'（参照：' . $first . '）a',
+	'参照：' . $first . '）。',
+	'（参照：' . $first . '）。' . $first,
+	'（参照：' . $first . '）。https://extra.test/file',
+] as $bad ) {
+	$check( is_wp_error( $invoke( 'restore_checked_urls', $bad . ' ' . $second, $urls ) ), 'reject unresolved boundary or extra URI' );
+}
+$check( is_wp_error( $invoke( 'restore_checked_urls', strtr( $translated, [ $first => $second, $second => $first ] ), $urls ) ), 'reject reordered parenthetical tokens' );
+$check( is_wp_error( $invoke( 'restore_checked_urls', str_replace( $first, '', $translated ), $urls ) ), 'reject missing parenthetical token' );
+$check( ! empty( $invoke( 'url_inventory', strtr( $translated, $urls ) )['issues'] ), 'unprotected translated text remains ambiguous' );
+
 $body = '<!-- wp:paragraph --><p>选择的是www.example.test），在右侧 <a href="https://example.test/a?x=1">继续</a></p><!-- /wp:paragraph -->'
 	. '<!-- wp:image --><figure><img src="https://example.test/image.png" alt="选择的是www.example.test），在右侧"></figure><!-- /wp:image -->';
 $protected = $invoke( 'protect_content', $body, false, 'ja' );

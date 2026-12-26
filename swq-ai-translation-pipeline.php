@@ -3372,10 +3372,40 @@ REGEX;
 		// Term batches may use indices starting after the first unit's URI.
 		$index = (int) substr( array_key_first( $expected ), 6, 6 ) - 1;
 		$reprotected = self::protect_urls( $restored, $actual, $index );
+		if ( is_wp_error( $reprotected ) && 'swq_url_source_boundary_ambiguous' === $reprotected->get_error_code() ) {
+			$restored = self::delimit_parenthesized_urls( $restored, $expected );
+			$actual = [];
+			$reprotected = self::protect_urls( $restored, $actual, $index );
+		}
 		if ( is_wp_error( $reprotected ) || $actual !== $expected || is_wp_error( self::validate_exact_urls( $payload, $reprotected ) ) ) {
 			return new WP_Error( 'swq_openai_url_drift', 'The reconstructed text did not preserve the exact URI boundaries.' );
 		}
 		return $restored;
+	}
+
+	/** A translated parenthetical can put prose between the opening bracket
+	 * and a known URI. Delimit only matching visible values, leaving the prose
+	 * intact. The caller still requires a clean scan and the exact token map. */
+	private static function delimit_parenthesized_urls( string $text, array $expected ): string {
+		$inventory = self::url_inventory( $text );
+		$visible = array_filter( $inventory['urls'], static fn( $url ) => $url['protect'] );
+		if ( array_column( $visible, 'value' ) !== array_values( $expected ) ) {
+			return $text;
+		}
+		foreach ( array_reverse( $inventory['issues'] ) as $issue ) {
+			$offset = $issue['offset'];
+			$value = $issue['value'];
+			$left = substr( $text, 0, $offset );
+			$right = substr( $text, $offset + strlen( $value ) );
+			if ( 'unicode_punctuation_boundary' !== $issue['reason'] || ! $issue['protect']
+				|| ! preg_match( '/（[^（）<>\r\n]*\z/u', $left )
+				|| ! preg_match( '/\A）(?=\s|[、。，；！？]|(?![\x00-\x7f])\p{L}|$)/u', $right )
+				|| preg_match( '/[「」]/u', $value ) ) {
+				return $text;
+			}
+			$text = substr_replace( $text, '「' . $value . '」', $offset, strlen( $value ) );
+		}
+		return $text;
 	}
 
 	/** The shared inventory supplies evidence; diagnosis never guesses a URL
