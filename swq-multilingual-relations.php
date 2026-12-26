@@ -11,6 +11,7 @@ final class SWQ_Multilingual_Relations {
 	private const CANONICAL_TAG_LANGUAGE = 'zh';
 	private const PENDING = 'swq_ml_pending_tag_merge';
 	private const ALIASES = 'swq_ml_tag_aliases';
+	private const TAG_REVIEW = 'swq_ml_tag_review_';
 	private static bool $locked = false;
 	private const SERIES_SOURCE_ORDER = '_swq_ml_series_source_order';
 	private const HISTORY_NOTICE_HOOK = 'swq_ml_history_block_notice';
@@ -1903,55 +1904,269 @@ final class SWQ_Multilingual_Relations {
 			if ( $swap ) {
 				[ $a, $b ] = [ $b, $a ];
 			}
-			$keep = self::map( $a + $b );
-			$remove = [];
-			$cache_urls = [];
-			$posts = [];
-			foreach ( $b as $lang => $old ) {
-				if ( $keep[$lang] === $old ) {
-					continue;
-				}
-				$new = $keep[$lang];
-				$remove[$old] = $new;
-				// Retain the old archive URL solely for precise cache invalidation after deletion.
-				$old_url = get_term_link( $old, 'post_tag' );
-				if ( is_string( $old_url ) && '' !== $old_url ) {
-					$cache_urls[] = $old_url;
-				}
-				$objects = get_objects_in_term( $old, 'post_tag' );
-				if ( is_wp_error( $objects ) ) {
-					return $objects;
-				}
-				foreach ( $objects as $post_id ) {
-					$post_id = (int) $post_id;
-					if ( ! isset( $posts[$post_id] ) ) {
-						$tags = self::post_tags( $post_id );
-						if ( is_wp_error( $tags ) ) {
-							return $tags;
-						}
-						$posts[$post_id] = $tags;
+			$plan = self::build_merge_plan( $left, $right, $target, $name, $preferred_zh, $a, $b, $term_snapshots );
+			return is_wp_error( $plan ) ? $plan : self::fingerprint( $plan );
+		} );
+	}
+
+	/** Both callers establish their own identity requirements before selecting the retained group. */
+	private static function build_merge_plan( int $left, int $right, string $target, string $name, int $preferred_zh, array $a, array $b, array $term_snapshots ) {
+		$keep = self::map( $a + $b );
+		$remove = [];
+		$cache_urls = [];
+		$posts = [];
+		foreach ( $b as $lang => $old ) {
+			if ( $keep[$lang] === $old ) {
+				continue;
+			}
+			$new = $keep[$lang];
+			$remove[$old] = $new;
+			// Retain the old archive URL solely for precise cache invalidation after deletion.
+			$old_url = get_term_link( $old, 'post_tag' );
+			if ( is_string( $old_url ) && '' !== $old_url ) {
+				$cache_urls[] = $old_url;
+			}
+			$objects = get_objects_in_term( $old, 'post_tag' );
+			if ( is_wp_error( $objects ) ) {
+				return $objects;
+			}
+			foreach ( $objects as $post_id ) {
+				$post_id = (int) $post_id;
+				if ( ! isset( $posts[$post_id] ) ) {
+					$tags = self::post_tags( $post_id );
+					if ( is_wp_error( $tags ) ) {
+						return $tags;
 					}
-					if ( ! in_array( $old, $posts[$post_id], true ) || self::language( 'post', $post_id ) !== $lang ) {
-						return new WP_Error( 'swq_ml_invalid_article_tag', 'An article/tag relationship is inconsistent and needs review.', [ 'post_id' => $post_id, 'term_id' => $old ] );
-					}
-					foreach ( $posts[$post_id] as $tag_id ) {
-						if ( self::language( 'term', $tag_id ) !== $lang ) {
-							return new WP_Error( 'swq_ml_invalid_article_tag', 'An affected article already has a foreign-language tag; review before merging.', [ 'post_id' => $post_id, 'term_id' => $tag_id ] );
-						}
+					$posts[$post_id] = $tags;
+				}
+				if ( ! in_array( $old, $posts[$post_id], true ) || self::language( 'post', $post_id ) !== $lang ) {
+					return new WP_Error( 'swq_ml_invalid_article_tag', 'An article/tag relationship is inconsistent and needs review.', [ 'post_id' => $post_id, 'term_id' => $old ] );
+				}
+				foreach ( $posts[$post_id] as $tag_id ) {
+					if ( self::language( 'term', $tag_id ) !== $lang ) {
+						return new WP_Error( 'swq_ml_invalid_article_tag', 'An affected article already has a foreign-language tag; review before merging.', [ 'post_id' => $post_id, 'term_id' => $tag_id ] );
 					}
 				}
 			}
-			ksort( $posts );
-			$plan = [ 'status' => 'prepared', 'left' => $left, 'right' => $right, 'target' => $target, 'name' => $name, 'preferred_zh' => $preferred_zh, 'a' => $a, 'b' => $b, 'keep' => $keep, 'remove' => $remove, 'terms' => $term_snapshots, 'posts' => $posts, 'cache_urls' => $cache_urls ];
-			$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
-			return $plan;
+		}
+		ksort( $posts );
+		$plan = [ 'status' => 'prepared', 'left' => $left, 'right' => $right, 'target' => $target, 'name' => $name, 'preferred_zh' => $preferred_zh, 'a' => $a, 'b' => $b, 'keep' => $keep, 'remove' => $remove, 'terms' => $term_snapshots, 'posts' => $posts, 'cache_urls' => $cache_urls ];
+		return $plan;
+	}
+
+	private static function fingerprint( array $plan ): array {
+		$plan['id'] = hash( 'sha256', wp_json_encode( $plan ) );
+		return $plan;
+	}
+
+	/**
+	 * A separate operator provisions a reviewed record in a non-autoloaded option.
+	 * The command accepts its digest, never a caller-supplied name or a review file.
+	 */
+	public static function correct_tag( string $review_id, string $approved_plan = '', string $approved_members = '' ) {
+		return self::locked( static function () use ( $review_id, $approved_plan, $approved_members ) {
+			if ( ! current_user_can( 'manage_options' ) || ! current_user_can( get_taxonomy( 'post_tag' )->cap->manage_terms ) ) {
+				return new WP_Error( 'swq_ml_merge_forbidden', 'Historical corrections require an administrator with tag management rights.' );
+			}
+			if ( $error = self::pending_error() ) {
+				return $error;
+			}
+			if ( ! preg_match( '/^[a-f0-9]{64}$/D', $review_id ) || ( '' !== $approved_plan && ! preg_match( '/^[a-f0-9]{64}$/D', $approved_plan ) ) ) {
+				return new WP_Error( 'swq_ml_review_invalid', 'Expected SHA-256 review and plan identifiers.' );
+			}
+			$review = self::option( self::TAG_REVIEW . $review_id );
+			if ( ! is_array( $review ) || hash( 'sha256', wp_json_encode( $review ) ) !== $review_id ||
+				'approved' !== ( $review['status'] ?? '' ) || 'confirmed' !== ( $review['purpose'] ?? '' ) ||
+				! is_string( $review['evidence_sha256'] ?? null ) || ! preg_match( '/^[a-f0-9]{64}$/D', $review['evidence_sha256'] ) ||
+				! is_string( $review['evidence_row'] ?? null ) || '' === trim( $review['evidence_row'] ) ) {
+				return new WP_Error( 'swq_ml_review_invalid', 'A trusted, approved translation review and a confirmed source purpose are required.' );
+			}
+			if ( '' !== $approved_plan ) {
+				$completed = self::option( 'swq_ml_tag_merge_' . $approved_plan );
+				if ( is_array( $completed ) && 'completed' === ( $completed['status'] ?? '' ) &&
+					'historical_correction' === ( $completed['type'] ?? '' ) && $review_id === $completed['review_id'] &&
+					$approved_members === $completed['member_approval'] && self::valid_correction_journal( $completed ) ) {
+					return $completed;
+				}
+			}
+			$plan = self::correction_plan( $review_id, $review );
+			if ( is_wp_error( $plan ) || ( '' === $approved_plan && '' === $approved_members ) ) {
+				return $plan;
+			}
+			if ( $approved_plan !== $plan['id'] ) {
+				return new WP_Error( 'swq_ml_plan_stale', 'The correction plan differs from the approved preview.' );
+			}
+			if ( $approved_members !== $plan['member_approval'] ) {
+				return new WP_Error( 'swq_ml_members_unapproved', 'Explicit approval of every language disposition is required.' );
+			}
+			return self::commit_merge( $plan );
 		} );
+	}
+
+	private static function correction_plan( string $review_id, array $review ) {
+		foreach ( [ 'source_id', 'old_id', 'target_id' ] as $field ) {
+			if ( ! is_int( $review[$field] ?? null ) || $review[$field] < 1 ) {
+				return new WP_Error( 'swq_ml_review_invalid', 'The review must identify the source, historical and target tags.' );
+			}
+		}
+		foreach ( [ 'source_language', 'language', 'source_name', 'old_name', 'name' ] as $field ) {
+			if ( ! is_string( $review[$field] ?? null ) || '' === trim( $review[$field] ) ) {
+				return new WP_Error( 'swq_ml_review_invalid', 'The review must specify both languages and all three names.' );
+			}
+		}
+		$source = $review['source_id'];
+		$old = $review['old_id'];
+		$target = $review['target_id'];
+		$lang = $review['language'];
+		$from = $review['source_language'];
+		$name = $review['name'];
+		$losing = self::group( 'term', $source );
+		$retained = self::group( 'term', $target );
+		if ( is_wp_error( $losing ) || is_wp_error( $retained ) ) {
+			return is_wp_error( $losing ) ? $losing : $retained;
+		}
+		if ( $from === $lang || ( $losing[$from] ?? 0 ) !== $source || ( $losing[$lang] ?? 0 ) !== $old ||
+			( $retained[$lang] ?? 0 ) !== $target || $losing === $retained ||
+			$losing !== ( $review['source_group'] ?? null ) || $retained !== ( $review['target_group'] ?? null ) ) {
+			return new WP_Error( 'swq_ml_review_identity', 'The current groups do not match the reviewed identities.' );
+		}
+		if ( array_keys( $retained ) !== array_keys( $losing ) ) {
+			return new WP_Error( 'swq_ml_review_scope', 'Both groups must have the same languages for a whole-group correction.' );
+		}
+		$terms = [];
+		$urls = [];
+		foreach ( [ $retained, $losing ] as $group ) {
+			foreach ( $group as $code => $id ) {
+				$term = self::term( $id, 'post_tag' );
+				$url = get_term_link( $id, 'post_tag' );
+				if ( ! $term instanceof WP_Term || ! is_string( $url ) || '' === $url ) {
+					return new WP_Error( 'swq_ml_review_identity', 'A reviewed tag or archive is missing.' );
+				}
+				$terms[$id] = [ 'language' => $code, 'name' => $term->name, 'slug' => $term->slug, 'term_taxonomy_id' => (int) $term->term_taxonomy_id ];
+				$urls[$id] = $url;
+			}
+		}
+		if ( $terms[$source]['name'] !== $review['source_name'] || $terms[$old]['name'] !== $review['old_name'] ||
+			$terms[$old]['name'] === $name || $terms[$target]['name'] !== $name || self::stored_name( $name, 'post_tag' ) !== $name ) {
+			return new WP_Error( 'swq_ml_review_identity', 'The stored names do not match the reviewed historical correction.' );
+		}
+		$matches = self::exact_terms( 'post_tag', $lang, $name, 0 );
+		if ( is_wp_error( $matches ) || ! in_array( $target, $matches, true ) ) {
+			return new WP_Error( 'swq_ml_review_identity', 'The selected target must be an exact match in the reviewed language.' );
+		}
+		if ( ( count( $matches ) > 1 || isset( $review['candidate_ids'] ) ) && ( $review['candidate_ids'] ?? null ) !== $matches ) {
+			return new WP_Error( 'swq_ml_review_ambiguous', 'Review all matching target IDs and explicitly select one.' );
+		}
+		$groups = self::correction_groups( $retained, $losing );
+		if ( is_wp_error( $groups ) ) {
+			return $groups;
+		}
+		ksort( $terms );
+		$plan = self::build_merge_plan( $target, $old, $lang, $name, 0, $retained, $losing, $terms );
+		if ( is_wp_error( $plan ) ) {
+			return $plan;
+		}
+		$plan['type'] = 'historical_correction';
+		$plan['review_id'] = $review_id;
+		$plan['review'] = $review;
+		$plan['matches'] = $matches;
+		$plan['groups'] = $groups;
+		$plan['urls'] = $urls;
+		$plan['dispositions'] = [];
+		$approval = [];
+		foreach ( $losing as $code => $id ) {
+			$plan['dispositions'][$code] = [ 'retire' => $id, 'keep' => $retained[$code] ];
+			$approval[] = $code . ':' . $id . ':' . $retained[$code];
+		}
+		$plan['member_approval'] = implode( ',', $approval );
+		$plan['articles'] = [];
+		$plan['article_state'] = [];
+		foreach ( $terms as $id => $term ) {
+			$objects = get_objects_in_term( $id, 'post_tag' );
+			if ( is_wp_error( $objects ) ) {
+				return $objects;
+			}
+			$objects = array_map( 'intval', $objects );
+			sort( $objects );
+			$plan['articles'][$id] = $objects;
+			foreach ( $objects as $post_id ) {
+				$tags = $plan['posts'][$post_id] ?? self::post_tags( $post_id );
+				if ( is_wp_error( $tags ) || ! in_array( $id, $tags, true ) || self::language( 'post', $post_id ) !== $term['language'] ) {
+					return new WP_Error( 'swq_ml_invalid_article_tag', 'A reviewed tag has inconsistent article membership.' );
+				}
+				$status = get_post_status( $post_id );
+				if ( 'post' !== get_post_type( $post_id ) || ! in_array( $status, [ 'publish', 'draft' ], true ) ) {
+					return new WP_Error( 'swq_ml_invalid_article_tag', 'Only published and draft articles are supported for historical corrections.' );
+				}
+				$plan['article_state'][$post_id] = [ 'language' => $term['language'], 'status' => $status, 'tags' => $tags, 'after' => self::final_tags( $tags, $plan['remove'] ) ];
+			}
+		}
+		// A previous correction can change a shared target even when all source tags were empty.
+		$aliases = self::option( self::ALIASES, [] );
+		if ( ! is_array( $aliases ) || array_intersect_key( $aliases, $terms ) ) {
+			return new WP_Error( 'swq_ml_review_identity', 'A live reviewed tag is also recorded as an alias.' );
+		}
+		$plan['target_aliases'] = array_intersect( $aliases, $retained );
+		$plan['alias_baseline'] = $aliases;
+		return self::fingerprint( $plan );
+	}
+
+	/** A valid forward map alone cannot exclude a stray physical member or a third group's claim. */
+	private static function correction_groups( array $retained, array $losing ) {
+		$taxonomy = self::model( 'term' )->get_tax_translations();
+		$groups = [];
+		foreach ( array_filter( [ $retained, $losing ] ) as $map ) {
+			$row = self::relationship( reset( $map ), $taxonomy );
+			if ( ! is_array( $row ) || isset( $groups[$row['term_id']] ) ) {
+				return new WP_Error( 'swq_ml_group_invalid', 'Expected two distinct physical groups.' );
+			}
+			$raw = @unserialize( $row['description'], [ 'allowed_classes' => false ] );
+			$physical = get_objects_in_term( (int) $row['term_id'], $taxonomy );
+			$ids = array_values( $map );
+			sort( $ids );
+			if ( ! is_array( $raw ) || array_diff_key( $raw, $map ) || is_wp_error( $physical ) || array_map( 'intval', $physical ) !== $ids ) {
+				return new WP_Error( 'swq_ml_group_invalid', 'The physical group differs from its complete translation map.' );
+			}
+			$group_term = self::term( (int) $row['term_id'], $taxonomy );
+			if ( ! $group_term instanceof WP_Term ) {
+				return new WP_Error( 'swq_ml_group_invalid', 'The translation group term is missing.' );
+			}
+			$groups[$row['term_id']] = [ 'term_taxonomy_id' => (int) $group_term->term_taxonomy_id, 'members' => $map ];
+		}
+		$claims = self::correction_claims( array_merge( array_values( $retained ), array_values( $losing ) ) );
+		if ( is_wp_error( $claims ) || count( $claims ) !== count( $groups ) || array_diff( $claims, array_keys( $groups ) ) ) {
+			return new WP_Error( 'swq_ml_group_invalid', 'Another translation group claims a reviewed member.' );
+		}
+		return $groups;
+	}
+
+	private static function correction_claims( array $ids ) {
+		global $wpdb;
+		$taxonomy = self::model( 'term' )->get_tax_translations();
+		$pattern = '(i:|s:[0-9]+:")(' . implode( '|', $ids ) . ')(;|";)';
+		$claims = $wpdb->get_col( $wpdb->prepare( "SELECT term_id FROM {$wpdb->term_taxonomy} WHERE taxonomy = %s AND description REGEXP %s", $taxonomy, $pattern ) );
+		return $wpdb->last_error ? new WP_Error( 'swq_ml_group_invalid', 'Unable to verify reverse translation claims.' ) : array_map( 'intval', $claims );
+	}
+
+	private static function valid_correction_journal( array $plan ): bool {
+		if ( ! is_string( $plan['review_id'] ?? null ) || ! preg_match( '/^[a-f0-9]{64}$/D', $plan['review_id'] ) ||
+			self::option( self::TAG_REVIEW . $plan['review_id'] ) !== ( $plan['review'] ?? null ) ||
+			! in_array( $plan['status'] ?? '', [ 'prepared', 'migrated', 'linked', 'deleted', 'completed' ], true ) ) {
+			return false;
+		}
+		$id = $plan['id'] ?? '';
+		unset( $plan['id'] );
+		$plan['status'] = 'prepared';
+		return self::fingerprint( $plan )['id'] === $id;
 	}
 
 	public static function execute_plan( array $plan ) {
 		return self::locked( static function () use ( $plan ) {
 			if ( $error = self::pending_error() ) {
 				return $error;
+			}
+			if ( isset( $plan['type'] ) ) {
+				return new WP_Error( 'swq_ml_plan_invalid', 'Typed plans require their own approval entry point.' );
 			}
 			if ( 'already_merged' === ( $plan['status'] ?? '' ) ) {
 				return $plan;
@@ -1966,15 +2181,19 @@ final class SWQ_Multilingual_Relations {
 			if ( ( $fresh['id'] ?? '' ) !== $plan['id'] ) {
 				return new WP_Error( 'swq_ml_plan_stale', 'The merge plan has changed; obtain a new preview.' );
 			}
-			if ( ! self::can_merge( $fresh ) ) {
-				return new WP_Error( 'swq_ml_merge_forbidden', 'Insufficient permissions to merge all tags and article relationships.' );
-			}
-			do_action( 'swq_multilingual_tag_merge_prepared', $fresh );
-			if ( ! self::put_option( self::PENDING, $fresh ) ) {
-				return new WP_Error( 'swq_ml_journal_failed', 'The merge journal could not be persisted.' );
-			}
-			return self::apply_plan( $fresh );
+			return self::commit_merge( $fresh );
 		} );
+	}
+
+	private static function commit_merge( array $fresh ) {
+		if ( ! self::can_merge( $fresh ) ) {
+			return new WP_Error( 'swq_ml_merge_forbidden', 'Insufficient permissions to merge all tags and article relationships.' );
+		}
+		do_action( 'swq_multilingual_tag_merge_prepared', $fresh );
+		if ( ! self::put_option( self::PENDING, $fresh ) ) {
+			return new WP_Error( 'swq_ml_journal_failed', 'The merge journal could not be persisted.' );
+		}
+		return self::apply_plan( $fresh );
 	}
 
 	public static function resume_merge( string $id ) {
@@ -1983,6 +2202,9 @@ final class SWQ_Multilingual_Relations {
 			if ( ! is_array( $plan ) || $plan['id'] !== $id ) {
 				$completed = preg_match( '/^[a-f0-9]{64}$/D', $id ) ? self::option( 'swq_ml_tag_merge_' . $id ) : false;
 				return is_array( $completed ) ? $completed : new WP_Error( 'swq_ml_plan_missing', 'No matching pending or completed merge.' );
+			}
+			if ( isset( $plan['type'] ) && ( 'historical_correction' !== $plan['type'] || ! current_user_can( 'manage_options' ) || ! self::valid_correction_journal( $plan ) ) ) {
+				return new WP_Error( 'swq_ml_plan_invalid', 'The correction journal failed its approval fingerprint check.' );
 			}
 			return self::can_merge( $plan ) ? self::apply_plan( $plan ) : new WP_Error( 'swq_ml_merge_forbidden', 'Insufficient permissions to resume the merge.' );
 		} );
@@ -2052,8 +2274,94 @@ final class SWQ_Multilingual_Relations {
 		return true;
 	}
 
+	/** Check the actual progress, including the window between a mutation and its journal update. */
+	private static function verify_correction_state( array $plan ) {
+		$stage = $plan['status'];
+		$aliases = self::option( self::ALIASES, [] );
+		$baseline = $plan['alias_baseline'] ?? null;
+		if ( ! is_array( $baseline ) || ! is_array( $aliases ) || array_diff_assoc( $baseline, $aliases ) ) {
+			return new WP_Error( 'swq_ml_plan_changed', 'A historical alias is missing or changed.' );
+		}
+		$published = array_intersect_key( $aliases, $plan['remove'] );
+		$linked = in_array( $stage, [ 'linked', 'deleted' ], true );
+		if ( ( $published && ( ! $linked || array_diff_assoc( $plan['remove'], $published ) ) ) ||
+			( 'deleted' === $stage && ! $published ) ) {
+			return new WP_Error( 'swq_ml_plan_changed', 'The retirement aliases do not match the journal stage.' );
+		}
+		$gone = [];
+		foreach ( $plan['remove'] as $old => $new ) {
+			$term = self::term( $old );
+			if ( null === $term ) {
+				if ( ! $published || self::canonical_term( $old ) !== $new ) {
+					return new WP_Error( 'swq_ml_plan_changed', 'A missing tag has no approved alias.' );
+				}
+				$gone[$old] = true;
+			} elseif ( 'deleted' === $stage || ! $term instanceof WP_Term ) {
+				return new WP_Error( 'swq_ml_plan_changed', 'A retired tag still exists or cannot be verified.' );
+			}
+		}
+		$groups = self::verify_correction_groups( $plan, $gone );
+		if ( is_wp_error( $groups ) ) {
+			return $groups;
+		}
+		foreach ( $plan['article_state'] as $post_id => $before ) {
+			wp_cache_delete( $post_id, 'posts' );
+			$post = get_post( $post_id );
+			$tags = self::post_tags( $post_id );
+			$required = array_diff_key( array_flip( $before['tags'] ), $gone );
+			if ( 'prepared' !== $stage ) {
+				$required += array_flip( $before['after'] );
+			}
+			if ( ! $post instanceof WP_Post || (int) $post->ID !== $post_id || 'post' !== $post->post_type ||
+				$before['status'] !== $post->post_status || self::language( 'post', $post_id ) !== $before['language'] ||
+				is_wp_error( $tags ) || array_diff( array_keys( $required ), $tags ) || array_intersect( array_keys( $gone ), $tags ) ) {
+				return new WP_Error( 'swq_ml_articles_changed', 'A reviewed article or protected tag changed.', [ 'post_id' => $post_id ] );
+			}
+			foreach ( array_diff( $tags, $before['tags'] ) as $added ) {
+				if ( isset( $plan['remove'][$added] ) || self::language( 'term', $added ) !== $before['language'] ) {
+					return new WP_Error( 'swq_ml_articles_changed', 'An unexpected retiring or foreign-language tag was added.', [ 'post_id' => $post_id ] );
+				}
+			}
+		}
+		return true;
+	}
+
+	private static function verify_correction_groups( array $plan, array $gone ) {
+		// The intact target already has the approved map. Polylang removes the losing
+		// group's members one at a time, so only the still-live subset may remain.
+		$losing = array_diff( $plan['b'], array_keys( $gone ) );
+		$expected = $plan['groups'];
+		foreach ( $expected as $id => $group ) {
+			if ( $group['members'] === $plan['b'] ) {
+				$expected[$id]['members'] = $losing;
+				if ( ! $losing ) {
+					unset( $expected[$id] );
+				}
+			}
+		}
+		$claims = self::correction_claims( array_keys( $plan['terms'] ) );
+		if ( is_wp_error( $claims ) || count( $claims ) !== count( $expected ) || array_diff( $claims, array_keys( $expected ) ) ) {
+			return new WP_Error( 'swq_ml_group_invalid', 'Unexpected translation claims for reviewed or retired members.' );
+		}
+		$groups = self::correction_groups( $plan['keep'], $losing );
+		if ( $groups !== $expected || self::group( 'term', $plan['left'] ) !== $plan['keep'] ||
+			( $losing && self::group( 'term', reset( $losing ) ) !== $losing ) ) {
+			return new WP_Error( 'swq_ml_group_invalid', 'The live groups do not match the approved retirement progress.' );
+		}
+		foreach ( $gone as $old => $unused ) {
+			if ( null !== self::relationship( $old, self::model( 'term' )->get_tax_translations() ) ) {
+				return new WP_Error( 'swq_ml_group_invalid', 'A retired member still has a physical translation group.' );
+			}
+		}
+		return true;
+	}
+
 	/** Reject any intervening unrelated group link; a partial save may contain a subset of the journaled IDs. */
 	private static function validate_plan_scope( array $plan ) {
+		if ( 'historical_correction' === ( $plan['type'] ?? '' ) ) {
+			$result = self::verify_correction_state( $plan );
+			if ( is_wp_error( $result ) ) { return $result; }
+		}
 		$allowed = [];
 		foreach ( [ $plan['a'], $plan['b'] ] as $group ) {
 			foreach ( $group as $language => $id ) {
@@ -2071,6 +2379,10 @@ final class SWQ_Multilingual_Relations {
 			}
 			if ( self::language( 'term', $id ) !== $language || $term->name !== $plan['terms'][$id]['name'] || $term->slug !== $plan['terms'][$id]['slug'] ) {
 				return new WP_Error( 'swq_ml_plan_changed', 'A journaled tag changed language, name or URL slug.', [ 'plan_id' => $plan['id'], 'term_id' => $id ] );
+			}
+			if ( 'historical_correction' === ( $plan['type'] ?? '' ) &&
+				( (int) $term->term_taxonomy_id !== $plan['terms'][$id]['term_taxonomy_id'] || get_term_link( $term, 'post_tag' ) !== $plan['urls'][$id] ) ) {
+				return new WP_Error( 'swq_ml_plan_changed', 'A reviewed taxonomy identity or archive URL changed.', [ 'plan_id' => $plan['id'], 'term_id' => $id ] );
 			}
 			$row = self::relationship( $id, $taxonomy );
 			if ( is_wp_error( $row ) ) {
@@ -2125,6 +2437,10 @@ final class SWQ_Multilingual_Relations {
 				}
 			}
 			if ( 'migrated' === $plan['status'] ) {
+				if ( 'historical_correction' === ( $plan['type'] ?? '' ) ) {
+					$result = self::validate_plan_scope( $plan );
+					if ( is_wp_error( $result ) ) { return $result; }
+				}
 				// The deliberate omissions here are precisely the journaled losing members.
 				$result = self::save_group( 'term', $plan['keep'], true );
 				if ( is_wp_error( $result ) ) {
@@ -2184,7 +2500,15 @@ final class SWQ_Multilingual_Relations {
 					return new WP_Error( 'swq_ml_group_verify_failed', 'Final tag group verification failed.', [ 'plan_id' => $plan['id'] ] );
 				}
 			}
+			if ( 'historical_correction' === ( $plan['type'] ?? '' ) ) {
+				$result = self::validate_plan_scope( $plan );
+				if ( is_wp_error( $result ) ) { return $result; }
+			}
 			do_action( 'swq_multilingual_tag_merge_completed', $plan );
+			if ( 'historical_correction' === ( $plan['type'] ?? '' ) ) {
+				$result = self::validate_plan_scope( $plan );
+				if ( is_wp_error( $result ) ) { return $result; }
+			}
 			$plan['status'] = 'completed';
 			if ( ! self::put_option( 'swq_ml_tag_merge_' . $plan['id'], $plan ) ) {
 				return new WP_Error( 'swq_ml_journal_failed', 'Could not persist the completed merge record.' );
@@ -2569,6 +2893,16 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
 		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
 		if ( $result['failed'] ) { WP_CLI::halt( 1 ); }
+	} );
+	WP_CLI::add_command( 'swq multilingual correct-tag', static function ( $args, $options ) {
+		if ( count( $args ) !== 1 || array_diff_key( $options, [ 'plan' => true, 'members' => true ] ) ||
+			isset( $options['plan'] ) !== isset( $options['members'] ) ||
+			( isset( $options['plan'] ) && ( ! is_string( $options['plan'] ) || ! is_string( $options['members'] ) || '' === $options['plan'] || '' === $options['members'] ) ) ) {
+			WP_CLI::error( 'Provide a trusted review ID. To execute, also supply both --plan and --members from the approved preview.' );
+		}
+		$result = SWQ_Multilingual_Relations::correct_tag( $args[0], $options['plan'] ?? '', $options['members'] ?? '' );
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
 	} );
 	WP_CLI::add_command( 'swq multilingual merge-tags', static function ( $args, $options ) {
 		if ( count( $args ) !== 2 || ! isset( $options['target'], $options['name'] ) ) {
