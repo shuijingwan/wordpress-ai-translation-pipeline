@@ -21,7 +21,7 @@ final class SWQ_AI_Translation_Pipeline {
 	private const OPENAI_MAX_COMPLETION_TOKENS = 128000;
 	private const OPENAI_REASONING_EFFORT = 'xhigh';
 	private const URL_RULE = 'Copy all original URLs and their query strings exactly, including existing affiliate and tracking parameters. Never add, remove, rewrite or reorder URL parameters. Never inject utm_source=chatgpt.com or any other new tracking parameter.';
-	private const URL_TOKEN_RULE = 'SWQURL tokens each represent one exact original URI; copy every token unchanged, once, in the same order and textual context. Preserve the surrounding punctuation and keep the URI separate from adjoining prose.';
+	private const URL_TOKEN_RULE = 'SWQURL tokens each represent one exact original URI or technical literal; copy every token unchanged, once, in the same order and textual context. Preserve the surrounding punctuation and keep the URI separate from adjoining prose.';
 	private const NORMAL_MIN_OUTPUT_TOKENS = 65536;
 	private const FULL_ARTICLE_MAX_OUTPUT_TOKENS = 131072;
 	private const FULL_ARTICLE_TIMEOUT = 600;
@@ -249,6 +249,9 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! empty( self::$state['active'] ) ) { self::$state['receipt_key'] = $key; }
 		$receipt = self::fresh_queue_job( $key );
 		if ( $receipt ) {
+			if ( ( $receipt['plan'] ?? '' ) !== self::$history_receipts['plan'] || ( $receipt['post_id'] ?? 0 ) !== self::$history_receipts['source_id'] || ( $receipt['target'] ?? '' ) !== self::$history_receipts['target'] ) {
+				return new WP_Error( 'swq_history_api_identity', 'The stored request receipt does not match the task identity.' );
+			}
 			if ( 'received' !== $receipt['status'] ) { return new WP_Error( 'swq_history_api_unconfirmed', 'A prior identical request has no verified response; review its receipt before any replay.' ); }
 			$body = self::decode_request_body( $receipt['response']['body'] ?? '' );
 			if ( ! empty( self::$history_receipts['retry_confirmed'] ) && 429 === (int) ( $receipt['response']['response']['code'] ?? 0 ) && empty( $body['usage'] ) && empty( $body['choices'] ) && ! isset( $receipt['prior_rejection'] ) ) {
@@ -451,6 +454,15 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! current_user_can( 'edit_others_posts' ) ) {
 			unset( $input['additional_prompt'] );
 		}
+		if ( '' === self::$queue_option && class_exists( 'SWQ_Multilingual_Relations' )
+			&& ( SWQ_Multilingual_Relations::ordinary_queue_required( sanitize_key( $input['target_language'] ?? '' ) )
+				|| ( ! empty( $input['overwrite'] ) && SWQ_Multilingual_Relations::auto_configured() ) ) ) {
+			$input['post_ids'] = [ $post_id ];
+			$input['background'] = true;
+			$submission = self::translate_bulk( $input );
+			if ( is_wp_error( $submission ) ) { return $submission; }
+			return [ 'source_post_id' => $post_id, 'target_language' => sanitize_key( $input['target_language'] ), 'queued' => true ] + $submission['tasks'][$post_id];
+		}
 		ignore_user_abort( true );
 		// A whole job can contain multiple long model requests. HTTP timeouts remain bounded.
 		set_time_limit( 0 );
@@ -460,10 +472,12 @@ final class SWQ_AI_Translation_Pipeline {
 		$previous_context = self::$translation_context;
 		self::$translation_context = [ 'post_id' => $post_id, 'target_language' => sanitize_key( $input['target_language'] ?? '' ) ];
 		if ( 'swq_ml_auto_api_' === ( self::$history_receipts['receipt_prefix'] ?? '' ) ) { self::$translation_context['operation'] = 'automatic_post'; }
+		$previous_receipts = self::$history_receipts;
 		self::trace_event( 'article_entry', self::$translation_context );
 		try {
 			return self::with_translation_model( $input, static fn() => self::run_full_article_job( $input ) );
 		} finally {
+			self::$history_receipts = $previous_receipts;
 			SlyTranslate\TranslationProgressTracker::clear_progress( $post_id );
 			self::$translation_context = $previous_context;
 		}
@@ -596,6 +610,23 @@ final class SWQ_AI_Translation_Pipeline {
 			if ( isset( $args['input_schema']['properties']['post_status'] ) ) {
 				$args['input_schema']['properties']['post_status']['description'] = 'New translations are drafts; overwrites retain the current target status.';
 			}
+			if ( 'ai-translate/translate-content' === $name ) {
+				$schema = &$args['output_schema'];
+				$schema['properties']['queued'] = [ 'type' => 'boolean' ];
+				$schema['properties']['task_key'] = [ 'type' => 'string' ];
+				$schema['properties']['job_id'] = [ 'type' => 'string' ];
+				$schema['properties']['status'] = [ 'type' => 'string' ];
+				$schema['required'] = [ 'source_post_id' ];
+				$schema['anyOf'] = [
+					[ 'required' => [ 'translated_post_id' ] ],
+					[ 'required' => [ 'queued', 'task_key', 'target_language' ] ],
+				];
+				unset( $schema );
+			}
+			if ( 'ai-translate/translate-content-bulk' === $name ) {
+				$args['output_schema']['properties']['tasks'] = [ 'type' => 'object', 'description' => 'Per-source business tasks. Read the task key in the shared coordinator until a native job is dispatched.' ];
+				$args['output_schema']['properties']['job_id']['description'] = 'Native job identifier if dispatched. Empty while waiting for a coordinator boundary.';
+			}
 			if ( in_array( $name, [ 'ai-translate/translate-content-bulk', 'ai-translate/apply-client-translation-bulk' ], true ) ) {
 				$args['output_schema']['properties']['results']['items']['properties']['error']['type'] = [ 'string', 'null' ];
 			}
@@ -694,11 +725,26 @@ final class SWQ_AI_Translation_Pipeline {
 			unset( $input['additional_prompt'] );
 		}
 		$summary = [ 'results' => [], 'total' => count( $ids ), 'succeeded' => 0, 'failed' => 0, 'skipped' => 0 ];
-		if ( ! empty( $input['background'] ) && SlyTranslate\TranslationQueue::is_available() ) {
-			return self::with_translation_model( $input, static function () use ( $ids, $to, $input, $summary ) {
+		$managed = class_exists( 'SWQ_Multilingual_Relations' ) && ( SWQ_Multilingual_Relations::ordinary_queue_required( $to )
+			|| ( ( ! empty( $input['overwrite'] ) || ! empty( $input['background'] ) ) && SWQ_Multilingual_Relations::auto_configured() ) );
+		if ( $managed || ! empty( $input['background'] ) ) {
+			return self::with_translation_model( $input, static function () use ( $ids, $to, $input, $summary, $managed ) {
 				$input['model_slug'] = self::$selected_model;
-				$input = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug', 'history_plan', 'auto_task' ] ) );
-				$queued = SlyTranslate\TranslationQueue::enqueue_bulk( $ids, $to, $input );
+				$options = array_intersect_key( $input, array_flip( [ 'post_status', 'overwrite', 'translate_title', 'additional_prompt', 'source_language', 'model_slug' ] ) );
+				if ( $managed || ! empty( $options['overwrite'] ) ) {
+					if ( ! class_exists( 'SWQ_Multilingual_Relations' ) ) { return new WP_Error( 'swq_multilingual_dependency_missing', 'The shared coordinator is required.' ); }
+					$tasks = [];
+					foreach ( $ids as $id ) {
+						$task = SWQ_Multilingual_Relations::submit_ordinary( $id, $to, $options );
+						if ( is_wp_error( $task ) ) {
+							$task->add_data( [ 'submitted' => $tasks, 'source_post_id' => $id ] );
+							return $task;
+						}
+						$tasks[$id] = $task;
+					}
+					return $summary + [ 'queued' => true, 'tasks' => $tasks, 'job_id' => count( $tasks ) === 1 ? reset( $tasks )['job_id'] : '' ];
+				}
+				$queued = self::enqueue_coordinated( $ids, $to, $options );
 				return is_wp_error( $queued ) ? $queued : $summary + [ 'queued' => true, 'job_id' => $queued['job_id'] ];
 			} );
 		}
@@ -707,6 +753,16 @@ final class SWQ_AI_Translation_Pipeline {
 			self::add_bulk_result( $summary, $id, self::translate_article( $input ) );
 		}
 		return $summary;
+	}
+
+	/** Native dispatch belongs to the coordinator. Public inputs cannot supply
+	 * a history plan or task pointer to bypass ordinary admission. */
+	public static function enqueue_coordinated( array $ids, string $target, array $options ) {
+		return self::with_translation_model( $options, static function () use ( $ids, $target, $options ) {
+			$options['model_slug'] = self::$selected_model;
+			$job = SlyTranslate\TranslationQueue::enqueue_bulk( $ids, $target, $options );
+			return is_wp_error( $job ) ? $job : $job + [ 'queued' => true ];
+		} );
 	}
 
 	private static function add_bulk_result( array &$summary, int $post_id, $result ): void {
@@ -720,7 +776,7 @@ final class SWQ_AI_Translation_Pipeline {
 			'status' => $status, 'error' => $error ? $result->get_error_message() : null,
 			'edit_link' => $id ? (string) get_edit_post_link( $id, 'raw' ) : '',
 		];
-		if ( $error && ! empty( $summary['options']['history_plan'] ) ) {
+		if ( $error && ( ! empty( $summary['options']['history_plan'] ) || ! empty( $summary['options']['auto_task'] ) ) ) {
 			// Preserve the actual WP_Error code before the native result loses it.
 			$last = array_key_last( $summary['results'] );
 			$summary['results'][ $last ]['error_code'] = (string) $result->get_error_code();
@@ -1048,6 +1104,9 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 
 		$existing_id = absint( $prepared['existing_translation_id'] ?? 0 );
+		if ( $overwrite && ! $existing_id ) {
+			return new WP_Error( 'swq_overwrite_target_missing', 'An overwrite requires an existing linked target.' );
+		}
 		if ( $existing_id && $overwrite && ! current_user_can( 'edit_post', $existing_id ) ) {
 			return new WP_Error( 'forbidden_post', 'The current user cannot edit the target translation.' );
 		}
@@ -1112,32 +1171,18 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( count( $content_units ) > 1 || ( [] === $content_units && '' !== trim( (string) get_post_field( 'post_content', $post_id, 'raw' ) ) ) ) {
 			return new WP_Error( 'swq_full_article_content_unit_count_invalid', 'The protected pipeline requires exactly one full article content unit.' );
 		}
-		// Detect source-side ambiguity before even short fields incur generation cost.
-		$prepared_content_protection = null;
-		if ( $content_units ) {
-			$prepared_content_protection = self::protect_content( (string) $content_units[0]['source'], false, $target_language );
-			if ( is_wp_error( $prepared_content_protection ) ) { return $prepared_content_protection; }
-		}
-		foreach ( $non_content_units as $unit ) {
-			if ( 'title' === $unit['field'] && ! $translate_title ) { continue; }
-			$field_map = [];
-			$checked = self::protect_urls( (string) $unit['source'], $field_map );
-			if ( is_wp_error( $checked ) ) {
-				if ( 'swq_url_source_boundary_ambiguous' === $checked->get_error_code() ) {
-					$checked->add_data( [ 'history_diagnosis' => [
-						'body_sha256' => hash( 'sha256', (string) get_post_field( 'post_content', $post_id, 'raw' ) ),
-						'target' => $target_language,
-						'lines' => [ '翻译前 URL 边界预检失败，字段：' . sanitize_key( (string) $unit['field'] ) . '。请核实该字段中的完整地址及分隔符；尚未发出模型请求。' ],
-					] ] );
-				}
-				return $checked;
-			}
-		}
-		foreach ( $prepared['swq_structured_meta'] ?? [] as $key => $value ) {
-			$meta_urls = [];
-			$checked = self::protect_structured_meta_urls( $value, $meta_urls );
-			if ( is_wp_error( $checked ) ) { return $checked; }
-			$prepared['swq_protected_meta'][$key] = [ 'value' => $checked, 'urls' => $meta_urls ];
+		$preflight = self::preflight_article( $prepared, $translate_title );
+		if ( is_wp_error( $preflight ) ) { return $preflight; }
+		$prepared['swq_protected_meta'] = $preflight['meta'];
+		// An ordinary queued overwrite has no history plan. Bind its receipts
+		// to the actual prepared source, including bytes hidden behind tokens.
+		if ( $overwrite && '' !== self::$queue_option && ( ! self::$history_receipts || 'swq_ml_ordinary_api_' === ( self::$history_receipts['receipt_prefix'] ?? '' ) ) ) {
+			self::$history_receipts = [
+				'receipt_prefix' => 'swq_ml_overwrite_api_',
+				'plan' => hash( 'sha256', serialize( [ $existing_id, $prepared['source_hash'], $prepared['units'], $prepared['swq_structured_meta'], self::PROMPT_POLICY_VERSION ] ) ),
+				'source_id' => $post_id,
+				'target' => $target_language,
+			] + ( self::$history_receipts ?? [] );
 		}
 
 		/*
@@ -1181,7 +1226,7 @@ final class SWQ_AI_Translation_Pipeline {
 					$post_id,
 					$article_title,
 					$article_excerpt,
-					$prepared_content_protection
+					$preflight['content']
 				);
 			} elseif ( 'title' === $field && ! $translate_title ) {
 				$translated = $source;
@@ -1195,7 +1240,8 @@ final class SWQ_AI_Translation_Pipeline {
 					$field,
 					$id,
 					$post_id,
-					$additional_prompt
+					$additional_prompt,
+					$preflight['fields'][$id]
 				);
 			}
 
@@ -1344,14 +1390,69 @@ final class SWQ_AI_Translation_Pipeline {
 
 	/** Preserve leaf URI values while leaving the native per-key/subkey selection
 	 * untouched. Each leaf's token identity is checked before any restoration. */
+	private static function preflight_article( array $prepared, bool $translate_title ) {
+		$result = [ 'content' => null, 'fields' => [], 'meta' => [] ];
+		$issues = [];
+		$content = '';
+		$target = $prepared['target_language'];
+		foreach ( $prepared['units'] as $unit ) {
+			$field = $unit['field'];
+			$source = (string) $unit['source'];
+			if ( 'title' === $field && ! $translate_title ) { continue; }
+			$urls = [];
+			if ( 'content' === $field ) {
+				$content = $source;
+				$checked = self::protect_content( $content, false, $target, true );
+				$result['content'] = $checked;
+			} else {
+				$checked = self::protect_urls( $source, $urls );
+				$result['fields'][$unit['id']] = [ 'value' => $checked, 'urls' => $urls ];
+			}
+			if ( is_wp_error( $checked ) ) {
+				if ( 'swq_url_source_boundary_ambiguous' !== $checked->get_error_code() ) { return $checked; }
+				foreach ( $checked->get_error_data()['url_issues'] as $issue ) {
+					$issues[] = $issue + [ 'field' => $field, 'unit' => $unit['id'] ];
+				}
+			}
+		}
+		foreach ( $prepared['swq_structured_meta'] ?? [] as $key => $value ) {
+			$urls = [];
+			$checked = self::protect_structured_meta_urls( $value, $urls );
+			if ( is_wp_error( $checked ) ) {
+				if ( 'swq_url_source_boundary_ambiguous' !== $checked->get_error_code() ) { return $checked; }
+				foreach ( $checked->get_error_data()['url_issues'] as $issue ) {
+					$issues[] = $issue + [ 'field' => 'meta', 'unit' => $key ];
+				}
+			}
+			$result['meta'][$key] = [ 'value' => $checked, 'urls' => $urls ];
+		}
+		if ( ! $issues ) { return $result; }
+		$id = (int) $prepared['source_post_id'];
+		if ( '' === $content ) { $content = (string) get_post_field( 'post_content', $id, 'raw' ); }
+		$diagnosis = self::source_url_diagnosis( $content, $issues, $target, $id );
+		return new WP_Error( 'swq_url_source_boundary_ambiguous', implode( "\n", $diagnosis['lines'] ), [
+			'url_issues' => $issues, 'history_diagnosis' => $diagnosis,
+		] );
+	}
+
 	private static function protect_structured_meta_urls( array $value, array &$map ) {
 		$error = null;
-		array_walk_recursive( $value, static function ( &$leaf ) use ( &$map, &$error ): void {
+		$issues = [];
+		array_walk_recursive( $value, static function ( &$leaf, $key ) use ( &$map, &$error, &$issues ): void {
 			if ( ! is_string( $leaf ) || $error ) { return; }
 			$checked = self::protect_urls( $leaf, $map, count( $map ) );
-			if ( is_wp_error( $checked ) ) { $error = $checked; } else { $leaf = $checked; }
+			if ( ! is_wp_error( $checked ) ) {
+				$leaf = $checked;
+			} elseif ( 'swq_url_source_boundary_ambiguous' === $checked->get_error_code() ) {
+				foreach ( $checked->get_error_data()['url_issues'] as $issue ) {
+					$issues[] = $issue + [ 'leaf' => $key ];
+				}
+			} else {
+				$error = $checked;
+			}
 		} );
-		return $error ?? $value;
+		if ( $error ) { return $error; }
+		return $issues ? new WP_Error( 'swq_url_source_boundary_ambiguous', 'Ambiguous metadata URI.', [ 'url_issues' => $issues ] ) : $value;
 	}
 
 	private static function translate_extended_meta( array $prepared ) {
@@ -1556,6 +1657,11 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 			return array_replace( $meta, array_map( static fn( $value ) => is_array( $value ) ? wp_slash( $value ) : $value, $extra_meta ) );
 		};
+		$expected_target = static fn( $id, $source_id, $target ) =>
+			$source_id === $apply_input['source_post_id'] && $target === $apply_input['target_language'] ? $existing_id : $id;
+		if ( $existing_id ) {
+			add_filter( 'swq_ml_expected_translation_id', $expected_target, 10, 3 );
+		}
 		add_filter( 'swq_ml_validated_translation_meta', $metadata, 10, 3 );
 		add_filter( 'swq_blog_link_sanitizer_preserve_translation', $preserve, 10, 2 );
 		try {
@@ -1563,6 +1669,9 @@ final class SWQ_AI_Translation_Pipeline {
 			$result = SlyTranslate\ClientTranslationWorkflowService::apply_single( $apply_input );
 			self::trace_event( 'apply_finished', [ 'result_type' => self::value_type( $result ), 'error_code' => is_wp_error( $result ) ? $result->get_error_code() : null ] );
 			if ( ! is_wp_error( $result ) ) {
+				if ( $existing_id && $existing_id !== (int) $result['translated_post_id'] ) {
+					return new WP_Error( 'swq_overwrite_target_changed', 'The saved target differs from the prepared translation.' );
+				}
 				foreach ( $extra_meta as $key => $expected ) {
 					if ( get_post_meta( $result['translated_post_id'], $key, true ) !== $expected ) {
 						return new WP_Error( 'swq_meta_persistence_failed', 'The translated metadata did not match the validated value.', [ 'translated_post_id' => $result['translated_post_id'], 'meta_key' => $key ] );
@@ -1571,6 +1680,7 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 			return self::continue_after_apply( $result, $apply_input, $content );
 		} finally {
+			remove_filter( 'swq_ml_expected_translation_id', $expected_target, 10 );
 			remove_filter( 'swq_ml_validated_translation_meta', $metadata, 10 );
 			remove_filter( 'swq_blog_link_sanitizer_preserve_translation', $preserve, 10 );
 		}
@@ -2440,15 +2550,16 @@ final class SWQ_AI_Translation_Pipeline {
 		string $field,
 		string $unit_id,
 		int $post_id,
-		string $additional_prompt
+		string $additional_prompt,
+		?array $protection = null
 	) {
 		$prompt = self::build_field_prompt( $additional_prompt, $field, $to );
 		if ( 'meta' === $field && preg_match( '/(?:title|description|metadesc|excerpt)$/i', $unit_id ) ) {
 			$prompt .= "\nThis is an SEO title or description. Use concise, natural phrasing and preserve the original search intent and technical facts. Keep template variables and product names exactly.";
 		}
 		$prompt .= "\n" . self::URL_RULE;
-		$url_map = [];
-		$protected_field = self::protect_urls( $source, $url_map );
+		$url_map = $protection['urls'] ?? [];
+		$protected_field = $protection['value'] ?? self::protect_urls( $source, $url_map );
 		if ( is_wp_error( $protected_field ) ) { return self::wrap_field_error( $protected_field, $post_id, $field, $unit_id, $source, '' ); }
 		if ( $url_map ) { $prompt .= "\n" . self::URL_TOKEN_RULE; }
 		self::trace_event(
@@ -2707,6 +2818,12 @@ final class SWQ_AI_Translation_Pipeline {
 
 		$full_prompt = implode( "\n\n", $prompt_parts );
 		$full_prompt .= "\n" . self::URL_RULE;
+		foreach ( $plain_regions as $region ) {
+			if ( ! empty( $region['fixed_lines'] ) ) {
+				$full_prompt .= "\nKeep each SWQBLOCK inside a Plaintext region on its own line, in place. Translate the surrounding natural language.";
+				break;
+			}
+		}
 		if ( self::url_tokens_in_order( $payload ) ) { $full_prompt .= "\n" . self::URL_TOKEN_RULE; }
 		self::$state = [
 			'active'          => true,
@@ -3022,7 +3139,7 @@ REGEX;
 	private static function scan_url_segment( string $text, int $base, bool $structured, bool $code, array &$result ): void {
 		if ( '' === $text ) { return; }
 		$starts = <<<'REGEX'
-~(?:https?|ftp)://|(?:mailto|tel):|(?<![a-z0-9_./:-])www\.|(?<![a-z0-9_:/])//(?=[\p{L}\p{N}\[])|(?<![a-z0-9._%:/-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d+)?(?=/|[?#][a-z0-9._%\~-])|(?<![a-z0-9_:/])/(?!/)(?=[^\s<>"'\\]*\?[a-z0-9._%\~-]+=)|(?<![a-z0-9_:/])(?:[a-z0-9._%\~-]+/)*[a-z0-9._%\~-]*\?(?=[a-z0-9._%\~-]+=)~iu
+~(?:https?|ftp)://|(?:mailto|tel):|\{\{[\w.-]+\}\}|(?<![a-z0-9_./:-])www\.|(?<![a-z0-9_:/])//(?=[\p{L}\p{N}\[])|(?<![a-z0-9._%:/-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d+)?(?=/|[?#][a-z0-9._%\~-])|(?<![a-z0-9_:/])/(?!/)(?=[^\s<>"'\\]*\?[a-z0-9._%\~-]+=)|(?<![a-z0-9_:/])(?:[a-z0-9._%\~-]+/)*[a-z0-9._%\~-]*\?(?=[a-z0-9._%\~-]+=)~iu
 REGEX;
 		if ( false === preg_match_all( $starts, $text, $matches, PREG_OFFSET_CAPTURE ) ) {
 			$result['issues'][] = [ 'offset' => $base, 'value' => '', 'reason' => 'invalid_text' ];
@@ -3071,6 +3188,35 @@ REGEX;
 			$decoded = html_entity_decode( $raw, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
 			$relative = str_starts_with( $raw, '//' );
 			$reason = '';
+			// A protocol name, search operand or template is a literal. Its
+			// complete spelling must survive even when it has no usable host.
+			if ( ! $structured && ! $enclosed && preg_match( '~^(?:https?|ftp)://[.,;!?]$~iD', $raw ) ) {
+				$raw = $prefix;
+				$covered = $at + strlen( $raw );
+				$right = substr( $text, $covered );
+			}
+			$scheme_only = preg_match( '~^(?:https?|ftp)://$~iD', $raw );
+			$search = preg_match( '~\b(?:href|src|action)\s*=\s*["\x27]?$~iD', $before );
+			$example = preg_match( '~(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|curl)|(?:请求|地址|网址|URL|URI|error|invalid)\s*[:：])\s*$~iuD', $before );
+			$template = str_starts_with( $raw, '{{' ) || preg_match( '~^(?:https?:)?//\{\{[\w.-]+\}\}~i', $raw );
+			$package = preg_match( '~^[\w.-]+\.[a-z]{2,63}/[\w./\~+@-]+[,:;!?)]?$~iD', $raw )
+				&& ( preg_match( '~(?:\bgo\s+(?:get|install|mod\s+download)(?:\s+-[\w-]+)*|\b(?:package|import|module)|\bgo:\s*(?:downloading|extracting)|(?:软件包|模块|包路径|导入路径)\s*[:：]?)\s*["\x27]?$~iuD', $before )
+					|| ( preg_match( '~(?:\bgo\b|软件包|导入路径|模块)~iu', $before ) && preg_match( '~/(?:v\d+|cmd/[\w-]+)(?:[.,;!?:)]|$)~iD', $raw ) ) );
+			if ( $template && str_starts_with( $raw, '{{' ) && ! preg_match( '~^\{\{[\w.-]+\}\}[/?:#]~', $raw ) ) {
+				$raw = $prefix;
+				$covered = $at + strlen( $raw );
+			}
+			if ( $package && ! $enclosed && preg_match( '/[.,;!?:)]$/D', $raw ) ) {
+				// Go import paths cannot end in a dot or these delimiters.
+				$raw = rtrim( $raw, '.,;!?:)' );
+				$covered = $at + strlen( $raw );
+			}
+			$literal = $template || $package || ( $scheme_only && ( $search || $enclosed || '' === $right || preg_match( '/\A[\s<.,;!?、。，；！？：]/u', $right ) ) )
+				|| ( $example && preg_match( '~^https?:///(?!/)~i', $raw ) );
+			if ( $literal && ! $structured && ( $enclosed || ! preg_match( '/[^\x00-\x7f]/u', $raw ) ) && ! preg_match( '/%(?![0-9a-f]{2})/i', $raw ) ) {
+				$result['urls'][] = [ 'offset' => $base + $at, 'value' => $raw, 'protect' => true, 'reason' => '' ];
+				continue;
+			}
 			if ( ! $structured && preg_match( '~\A&(?:lt|#60|#x3c);[^\s<>]+(?:>|&(?:gt|#62|#x3e);)~i', $right ) ) { $reason = 'uri_template_boundary'; }
 			if ( $relative ) {
 				$authority = preg_split( '~[/#?]~u', substr( $decoded, 2 ), 2 )[0];
@@ -3079,7 +3225,7 @@ REGEX;
 				// or a bracketed address is still treated as a possible URL.
 				$single_label = ! str_contains( $authority, '.' ) && ! str_starts_with( $authority, '[' ) && ! preg_match( '/^localhost(?::\d+)?$/i', $authority );
 				if ( ! $structured && ! $enclosed && ( preg_match( '~^//[A-Za-z_$][\w$]*(?:(?:::|->|\.)[A-Za-z_$][\w$]*)*\(~u', $raw ) || ( $single_label && $code && ! preg_match( '~[/#?:]~', substr( $raw, 2 ) ) ) ) ) { continue; }
-				if ( ! $structured && ! $enclosed && ( $single_label || $code ) ) { $reason = 'protocol_relative_context'; }
+				if ( ! $structured && ! $enclosed && $single_label ) { $reason = 'protocol_relative_context'; }
 			}
 			if ( ! $structured && ! $enclosed ) {
 				if ( preg_match( '~^(?:https?|ftp)://~i', $raw ) && preg_match( '/[a-z0-9+._-]\z/i', $before ) ) { $reason = 'scheme_boundary'; }
@@ -3091,7 +3237,11 @@ REGEX;
 				// Unicode punctuation is also legal within an IRI. Where it follows
 				// an internationalized component or introduces a URI-like suffix,
 				// the apparent prose delimiter cannot safely establish the boundary.
+				if ( preg_match( '/[^\x00-\x7f]/u', $raw ) && preg_match( '/\A[、。，；！？：）》】」』“”‘’«»]/u', $right ) ) {
+					$reason = 'unicode_punctuation_boundary';
+				}
 				if ( preg_match( '/\A[、。，；！？：）》】」』“”‘’«»](?=\S)/u', $right )
+					&& ! ( preg_match( '/\p{Han}\z/u', $before ) && preg_match( '/\A[，。；！？]\p{Han}/u', $right ) && ! preg_match( '/[^\x00-\x7f]/', $raw ) )
 					&& ( '' === $left || preg_match( '/\s/u', $left ) || preg_match( '/[^\x00-\x7f]/u', $raw ) || preg_match( '/\A.[a-z0-9\/?#&=%._~-]/iu', $right ) ) ) { $reason = 'unicode_punctuation_boundary'; }
 				if ( preg_match( '~(?:https?|ftp)://~iu', substr( $raw, strlen( $prefix ) ) ) && preg_match( '/[^\x00-\x7f]/u', $raw ) ) { $reason = 'multiple_uri_boundary'; }
 				$balanced_parentheses = str_ends_with( $raw, ')' ) && substr_count( $raw, '(' ) === substr_count( $raw, ')' );
@@ -3101,8 +3251,7 @@ REGEX;
 			if ( preg_match( '~^(?:https?|ftp)://~i', $decoded ) || $relative || str_starts_with( strtolower( $decoded ), 'www.' ) ) {
 				$uri = $relative ? 'https:' . $decoded : ( str_starts_with( strtolower( $decoded ), 'www.' ) ? 'https://' . $decoded : $decoded );
 				$parts = parse_url( $uri );
-				$protocol_literal = $enclosed && $raw === $prefix && preg_match( '~^(?:https?|ftp)://\z~i', $raw );
-				if ( ! $structured && ! $protocol_literal && ( false === $parts || empty( $parts['host'] ) || preg_match( '~[\s<>"\'\\\\()]~u', $parts['host'] ?? '' ) ) ) { $reason = 'invalid_authority'; }
+				if ( ! $structured && ( false === $parts || empty( $parts['host'] ) || preg_match( '~[\s<>"\'\\\\()]~u', $parts['host'] ?? '' ) ) ) { $reason = 'invalid_authority'; }
 			}
 			if ( ! $structured && preg_match( '/%(?![0-9a-f]{2})/i', $decoded ) ) { $reason = 'percent_encoding'; }
 			$entry = [ 'offset' => $base + $at, 'value' => $raw, 'protect' => ! $structured, 'reason' => $reason ];
@@ -3201,6 +3350,8 @@ REGEX;
 			$right = substr( $payload, $offset + strlen( $token ) );
 			$prefix = preg_match( '/[\p{L}\p{N}_]\z/u', $left ) && ! preg_match( '/SWQ(?!URL)[A-Z]+\d{6}END\z/', $left ) ? ' ' : '';
 			$suffix = preg_match( '/\A[\p{L}\p{N}.,;!?:\/#&=%_~+\-、。，；！？：]/u', $right ) && ! preg_match( '/\ASWQ(?!URL)[A-Z]+\d{6}END/', $right ) ? ' ' : '';
+			if ( preg_match( '/\A[，。；！？、]/u', $right ) && preg_match( '/\p{Han}\z/u', $left ) ) { $prefix = ''; $suffix = ''; }
+			if ( preg_match( '~^(?:https?|ftp)://$~iD', $map[$token] ) && preg_match( '/\A[.,;!?、。，；！？：]/u', $right ) ) { $suffix = ''; }
 			$payload = substr_replace( $payload, $prefix . $map[$token] . $suffix, $offset, strlen( $token ) );
 		}
 		return $payload;
@@ -3255,8 +3406,8 @@ REGEX;
 		return $error;
 	}
 
-	private static function source_url_diagnosis( string $content, array $issues, string $target ): array {
-		$lines = [ '正文 URL 边界预检失败，正文模型请求尚未发出。现有证据不足以确定完整地址，禁止自动截断或改写原文。' ];
+	private static function source_url_diagnosis( string $content, array $issues, string $target, int $post_id = 0 ): array {
+		$lines = [ ( $post_id ? "中文文章 {$post_id} " : '' ) . 'URL 边界预检失败，尚未发出模型请求。' ];
 		$blocks = [];
 		$flatten = static function ( array $items ) use ( &$flatten, &$blocks ): void {
 			foreach ( $items as $block ) {
@@ -3264,19 +3415,33 @@ REGEX;
 				$flatten( $block['innerBlocks'] ?? [] );
 			}
 		};
-		$flatten( parse_blocks( $content ) );
-		foreach ( array_slice( $issues, 0, 8 ) as $issue ) {
+		if ( array_filter( $issues, static fn( $issue ) => 'content' === ( $issue['field'] ?? 'content' ) ) ) {
+			$flatten( parse_blocks( $content ) );
+		}
+		foreach ( $issues as $issue ) {
 			$value = (string) $issue['value'];
-			$locations = [];
-			foreach ( $blocks as $index => $block ) {
-				if ( '' !== $value && str_contains( $block['innerHTML'], $value ) ) { $locations[] = $index + 1; }
+			$field = $issue['field'] ?? 'content';
+			$line = $field;
+			if ( isset( $issue['unit'] ) && $field !== $issue['unit'] ) { $line .= ' ' . $issue['unit']; }
+			if ( isset( $issue['leaf'] ) ) { $line .= '/' . $issue['leaf']; }
+			if ( 'content' === $field ) {
+				$locations = [];
+				foreach ( $blocks as $index => $block ) {
+					$html = html_entity_decode( $block['innerHTML'], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+					if ( '' === $value || ! str_contains( $html, $value ) ) { continue; }
+					$location = ( $index + 1 ) . ' ' . $block['blockName'];
+					if ( preg_match( '~\balt=(["\x27])([^>]*?)\1~iu', $html, $alt ) && str_contains( $alt[2], $value ) ) { $location .= ' 图片替代文本'; }
+					if ( preg_match( '~<figcaption\b[^>]*>(.*?)</figcaption>~isu', $html, $caption ) && str_contains( $caption[1], $value ) ) { $location .= ' 图片说明'; }
+					$locations[] = $location;
+				}
+				$line = $locations ? 'Gutenberg 区块 ' . implode( '、', $locations ) : '正文（请核实包含该 URI 的实际区块）';
 			}
-			$line = $locations ? 'Gutenberg 区块 ' . implode( '、', $locations ) : '正文（请核实包含该 URI 的实际区块）';
 			$line .= '，原因：' . ( $issue['reason'] ?? 'unknown' );
 			// Do not transmit query parameters, credentials, secrets or full content.
 			if ( '' !== $value && strlen( $value ) <= 180 && ! preg_match( '~[?@\r\n]|password|passwd|secret|authorization|bearer|api[_-]?key|access[_-]?token~i', $value ) ) { $line .= '，原始片段：' . $value; }
-			$lines[] = $line;
+			$lines[$line] = $line;
 		}
+		$lines = array_values( $lines );
 		$lines[] = '人工确认：核实完整 URI 的真实起止边界，将完整技术地址设置为行内代码或保留正常超链接。代码示例应以其原有准确语言的正式代码块保护。保留原字符、查询参数和链接语义后再按正式机制恢复。';
 		return [ 'body_sha256' => hash( 'sha256', $content ), 'target' => $target, 'lines' => $lines ];
 	}
@@ -3334,7 +3499,7 @@ REGEX;
 		return true;
 	}
 
-	private static function protect_content( string $content, bool $reveal_plaintext = false, string $target_language = 'en' ) {
+	private static function protect_content( string $content, bool $reveal_plaintext = false, string $target_language = 'en', bool $defer_diagnosis = false ) {
 		if ( preg_match( self::PROTECTED_TOKEN_REGEX, $content )
 			|| str_contains( $content, self::TRANSLATION_TAIL_GUARD )
 		) {
@@ -3389,10 +3554,40 @@ REGEX;
 			string $type,
 			bool $preserve_source = false
 		) use ( &$plain_regions, &$plain_index, $replace_block ): string {
+			$fixed_lines = [];
+			$visible = rtrim( $source_text, "\r\n" );
+			$has_prose = self::contains_cjk_text( $source_text );
+			if ( self::plaintext_is_transcript( $source_text ) || ( $preserve_source && str_contains( $source_text, "\x60\x60\x60" ) ) ) {
+				return $replace_block( [ $original ] );
+			}
+			if ( ! $preserve_source && $has_prose ) {
+				// Protect fences before the outer Markdown pass inserts anchors
+				// into an editable Plaintext region.
+				$visible = preg_replace_callback( '~^[ \t]*\x60{3}[^\r\n]*\R.*?^[ \t]*\x60{3}[ \t]*(?=\R|$)~msu', static function ( array $match ) use ( &$fixed_lines, $replace_block ): string {
+					$token = $replace_block( $match );
+					$fixed_lines[$token] = $match[0];
+					return $token;
+				}, $visible );
+				$lines = preg_split( '/\R/u', $visible );
+				$editable = false;
+				foreach ( $lines as $index => $line ) {
+					if ( self::plaintext_machine_line( $line ) ) {
+						$token = $replace_block( [ $line ] );
+						$fixed_lines[$token] = $line;
+						$lines[$index] = $token;
+					} elseif ( self::contains_cjk_text( $line ) ) {
+						$editable = true;
+					}
+				}
+				if ( $fixed_lines && ! $editable ) {
+					return $replace_block( [ $original ] );
+				}
+				if ( $fixed_lines ) { $visible = implode( "\n", $lines ); }
+			}
 			// A machine-only Plaintext block is already contractually immutable.
 			// If its code/template URI has no reliable boundary, retain the entire
 			// original block as a fixed token instead of exposing ambiguous bytes.
-			if ( ( $preserve_source || ( 'code_block_pro' === $type && ! self::contains_cjk_text( $source_text ) ) ) && self::url_inventory( $source_text )['issues'] ) {
+			if ( ( $preserve_source || ( 'code_block_pro' === $type && ! $has_prose ) ) && self::url_inventory( $source_text )['issues'] ) {
 				return $replace_block( [ $original ] );
 			}
 			$plain_index++;
@@ -3405,9 +3600,10 @@ REGEX;
 				'source_text'     => $source_text,
 				'type'            => $type,
 				'preserve_source' => $preserve_source,
+				'fixed_lines'     => $fixed_lines,
 			];
 
-			return $start_token . "\n" . rtrim( $source_text, "\r\n" ) . "\n" . $stop_token;
+			return $start_token . "\n" . $visible . "\n" . $stop_token;
 		};
 
 		$make_alt_region = static function (
@@ -3438,7 +3634,7 @@ REGEX;
 		 * Other code languages remain protected byte-for-byte as complete blocks.
 		 */
 		$next = preg_replace_callback(
-			'~<!--\s+wp:kevinbatdorf/code-block-pro\b[^>]*-->.*?<!--\s+/wp:kevinbatdorf/code-block-pro\s+-->~isu',
+			'~<!--\s+wp:kevinbatdorf/code-block-pro\b.*?-->.*?<!--\s+/wp:kevinbatdorf/code-block-pro\s+-->~isu',
 			static function ( array $matches ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
 				$block = (string) $matches[0];
 				$text  = self::extract_plaintext_code_block_pro_text( $block );
@@ -3619,7 +3815,9 @@ REGEX;
 		if ( is_wp_error( $payload ) ) {
 			if ( 'swq_url_source_boundary_ambiguous' === $payload->get_error_code() ) {
 				$data = $payload->get_error_data();
-				$data['history_diagnosis'] = self::source_url_diagnosis( $content, $data['url_issues'], $target_language );
+				if ( ! $defer_diagnosis ) {
+					$data['history_diagnosis'] = self::source_url_diagnosis( $content, $data['url_issues'], $target_language );
+				}
 				$payload->add_data( $data );
 			}
 			return $payload;
@@ -3973,6 +4171,23 @@ REGEX;
 		return 1 === preg_match( '/[\p{Han}\p{Hiragana}\p{Katakana}]/u', $text );
 	}
 
+	/** Require evidence of a transcript or a test vector, not just Han text,
+	 * a short label or a URL. Keep author prose editable in mixed blocks. */
+	private static function plaintext_machine_line( string $line ): bool {
+		return 1 === preg_match(
+			'~^\s*(?:[A-Z]:\\\\[^>\r\n]*>|PS\s+[A-Z]:\\\\[^>\r\n]*>|(?:\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d|\[(?:ERROR|WARN|INFO|DEBUG)\])\s*[^\r\n]*|(?:\S+\.js|\(index\)):\d+\s|[A-Z]+(?:Error|Exception):|(?:[A-Za-z]+[- ])+[A-Za-z]+:\s*https?://|\$\w+\s*[=:：]|\d{2,}\([^)\r\n]+\)(?:\s|$)|(?:curl|go\s+(?:install|get|build|run)|composer\s+\S+)\s|(?:[a-z_][\w.-]*=)[^\s]+$)~iu',
+			$line
+		) || 1 === preg_match( '~(.{2,16})\1{4,}~u', $line );
+	}
+
+	private static function plaintext_is_transcript( string $text ): bool {
+		// A prompt plus its output, browser console or repeated input with
+		// measured results gives context to otherwise free-form output lines.
+		return 1 === preg_match( '~^\s*(?:PS\s+)?[A-Z]:\\\\[^>\r\n]*>.+\R~imu', $text )
+			|| ( preg_match( '~^\s*(?:\S+\.js|\(index\)):\d+\s~mu', $text ) && preg_match( '~(?:Failed to load resource|(?:Error|Warning):|https?://)~i', $text ) )
+			|| ( preg_match( '~(.{2,16})\1{4,}~u', $text ) && preg_match( '~^\s*(?:\d{2,}\(|\$\w+\s*[=:：])~mu', $text ) );
+	}
+
 	private static function extract_plaintext_code_block_pro_text( string $block ): ?string {
 		$attributes = self::code_block_pro_attributes( $block );
 		$language   = strtolower( trim( (string) ( $attributes['language'] ?? '' ) ) );
@@ -4087,7 +4302,18 @@ REGEX;
 				);
 			}
 
-			if ( preg_match( self::PROTECTED_TOKEN_REGEX, preg_replace( '/SWQURL\d{6}END/', '', $translated_text ) ) ) {
+			$fixed = $region['fixed_lines'] ?? [];
+			$remaining = $translated_text;
+			foreach ( $fixed as $token => $line ) {
+				if ( 1 !== preg_match_all( '/^' . $token . '\r?$/m', $translated_text ) ) {
+					return self::plaintext_structure_error( 'swq_full_article_plaintext_boundary_drift', 'A fixed Plaintext line was removed, duplicated or joined to prose.' );
+				}
+				$remaining = str_replace( $token, '', $remaining );
+			}
+			if ( $fixed && '' === trim( $remaining ) ) {
+				return self::plaintext_structure_error( 'swq_full_article_plaintext_translation_empty', 'The editable Plaintext was omitted.' );
+			}
+			if ( preg_match( self::PROTECTED_TOKEN_REGEX, preg_replace( '/SWQURL\d{6}END/', '', $remaining ) ) ) {
 				return self::plaintext_structure_error(
 					'swq_full_article_plaintext_boundary_drift',
 					sprintf(
@@ -4138,6 +4364,7 @@ REGEX;
 			return $translated_text;
 		}
 
+		$translated_text = strtr( $translated_text, $region['fixed_lines'] ?? [] );
 		switch ( $type ) {
 			case 'code_block_pro':
 				$replacement = self::rebuild_plaintext_code_block_pro( $original, $translated_text );
@@ -4238,7 +4465,8 @@ REGEX;
 		$translated_lf  = str_replace( [ "\r\n", "\r" ], "\n", trim( $translated, "\r\n" ) );
 		$source_body    = rtrim( $source_lf, "\n" );
 		$source_trailer = substr( $source_lf, strlen( $source_body ) );
-		$normalized     = $translated_lf . $source_trailer;
+		$leading = substr( $source_body, 0, strspn( $source_body, "\n" ) );
+		$normalized = $leading . $translated_lf . $source_trailer;
 		if ( "\r\n" === $source_newline ) {
 			$normalized = str_replace( "\n", "\r\n", $normalized );
 		}

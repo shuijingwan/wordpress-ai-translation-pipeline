@@ -79,6 +79,27 @@ P2 在已冻结的 P0/P1 基线上完成生产翻译配置、运行限制、历�
 
 P3 收尾基于 `eebe93a0980de0737e25a83327898c4f943e8b7c`，通用提示词强化概念范围，统一新建附件标题、兼容相同文本译文复用及人工设置保护，目标分类关联保存后通过 Yoast API 映射主分类。三篇真实隔离日语草稿完成指定修订且全部原文章字段哈希保持一致，未产生新增付费 API 请求。真实四语回归需启用 Yoast SEO 29.1，详细测试及新审核包见 [P3 定向收尾工程记录](analysis/multilingual-p3-closeout-20261220.md)。
 
+## 共享翻译流水线与生产验收
+
+2026-12-26 的生产基线见 [开发基线](DEVELOPMENT-BASELINE.md)。本轮在 [P6 URL 完整性](analysis/p6-url-root-repair-20261222.md) 和 [P7 调度](analysis/multilingual-p7-scheduler-20261221.md) 的基础上完善了以下流程。
+
+- **源文预检**。标题、摘要、正文、图片替代文本、图注及参与翻译的元数据在模型请求前统一检查。一次汇总可定位的边界问题。URL 提取、保护及译后校验共用原始字节和顺序记录。结合标点、引号和代码上下文识别协议前缀、模块路径、模板与真实地址，保留边界明确的国际化地址。无法确定边界时保留诊断并阻断。
+- **Plaintext**。保留自然语言翻译。按上下文识别终端输出、浏览器日志及测试输入，保护整段记录或混合段落中的固定行和代码围栏。还原时校验标记、行边界及内容完整性。
+- **覆盖翻译**。通过 `ai-translate/translate-content-bulk` 提交单篇 `post_ids`、源语言、目标语言、模型、`background=true` 和 `overwrite=true`。用 `tasks[源文ID].task_key` 跟踪业务任务。已有目标必须匹配 Polylang 关联。回执绑定目标 ID、源文、翻译单元、结构化元数据和提示策略。保存后核对目标身份与内容。
+- **调度**。五分钟协调周期保留已派发任务的执行权，随后优先处理新文章。普通任务按持久化顺序执行，历史计划在每篇交接时确定下一篇的排队边界。覆盖任务单独记账。正常占用时 `pending` 可以没有 `job_id`，应等待自然派发。原生任务丢失、身份不符或翻译失败仍按正式机制阻断并通知。
+
+三篇中文文章共七个 Code Block Pro 区块由 Bash 恢复为 Plaintext，原始代码字节一致。对应日语文章已正式覆盖，保留原 ID、地址、发布时间及关联。
+
+| 中文 | 恢复区块 | 日语 | 调度验证 |
+| --- | --- | --- | --- |
+| 3869 | 2 个 | 29202 | 覆盖完成，直接派发导致的历史队列冲突促成本轮调度修复 |
+| 3924 | 第 2、4、5、7 个 | 29221 | 共享入口登记、等待、派发、完成，历史文章 4717 随后发布 |
+| 3986 | 第 2 个 | 29235 | 共享入口登记、等待、派发、完成，历史计划停在 4723 的标题预检 |
+
+后两篇各派发一次，六份新请求回执均成功。两篇正文经离线重放与生产保存结果逐字节一致。中日四个页面的规范网址、缓存读取和 IndexNow 指纹通过核对，IndexNow 返回 HTTP 200。覆盖任务未增加历史完成数。
+
+**历史调度收口**。4723 的标题使用文字端口占位符，触发 `invalid_authority`。将模板改写为“HTTP 地址（服务代号.命名空间:端口）”后，标题、摘要和完整正文通过正式预检。2026-12-26 仅执行一次 `wp swq multilingual history-run resume --target=ja`，原计划从 434/1575 继续。自然 Cron 于北京时间 18:41:40 发布 [4723 的日语译文 29452](https://ja.shuijingwanwq.com/2021/02/08/29452/)，18:46:25 发布 [4734 的日语译文 29454](https://ja.shuijingwanwq.com/2021/02/19/29454/)。两篇均通过正式发布验收，正文哈希、日期和关联与记录一致。计划范围及原 434 条完成记录保持完整，下一篇 4742 自然入队。
+
 ## 博客链接清理插件兼容性
 
 博客链接清理 MU Plugin 的正式源码、独立测试、安装说明和生产部署记录已迁至公开的 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 仓库。独立仓库初始提交为 [2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3](https://github.com/shuijingwan/wordpress-blog-link-sanitizer/commit/2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3)。源自本仓库的原始提交为 [b578ca7c409ace38b4a2307eb93efe10856aa5fd](https://github.com/shuijingwan/wordpress-ai-translation-pipeline/commit/b578ca7c409ace38b4a2307eb93efe10856aa5fd)。正式插件版本仍为 `2026.12.19.1`，原提交、独立仓库远端及只读核验的生产文件 SHA-256 均为 `069b7e83545d2790292abb730fb595df8fb7d71d7d0fd564ffe71152684144d8`。本次仓库归属调整未执行生产部署。
@@ -94,6 +115,8 @@ php swq-blog-link-sanitizer-compatibility-test.php /path/to/local-wordpress-sour
 独立仓库保留 90 项链接清理及保存入口检查。本仓库保留 27 项翻译兼容性检查，直接加载 WordPress HTML API、区块解析器、hook API 及 SlyTranslate 生产适配器，通过内存数据库和 Polylang API fixture 验证保存行为，并调用正式翻译流水线的 URL 校验、区块签名和精确保存方法。两个套件的 117 项通过输出与拆分前逐字一致。测试仅加载指定的本地源码，无站点启动、数据库连接或模型服务请求。此前生产非公开草稿验收记录见独立仓库 README 及上述原始提交。
 
 ## 测试
+
+共享流水线的定向回归见 [预检与保护](tests/translation-preflight-regression.php)、[覆盖翻译](tests/translation-overwrite-integration.php) 和 [调度](tests/translation-scheduler-integration.php)。预检套件复用 P9 的离线解析器及原生校验器。调度套件包含覆盖翻译和 P1 集成用例，使用隔离 WordPress、Polylang、SlyTranslate 与模拟 HTTP 响应。
 
 特色图片媒体附件与 alt 同步相关测试可通过以下命令运行：
 
