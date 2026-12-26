@@ -20,7 +20,45 @@ foreach ( [
 	$check( ! is_wp_error( $invoke( 'restore_checked_urls', $payload, $map ) ), 'round trip ' . $source );
 	$check( is_wp_error( $invoke( 'validate_exact_urls', $payload, str_replace( array_key_first( $map ), '', $payload ) ) ), 'missing literal rejected' );
 }
-foreach ( [ 'ahttps://host.test/x', 'https://host.test/x,', 'https://host.test/路径、说明', 'http:///x', 'https://host.test/%zz', '//internal/path' ] as $source ) {
+// A space inserted before a host can turn a valid closing delimiter into an
+// ambiguous boundary. The actual translated prose may need different spacing.
+foreach ( [
+	'这里选择的是www.example.test），在右侧',
+	'参照先www.example.test」、次の画面へ',
+	'参考www.example.test，继续阅读',
+	'See (https://example.test/a?x=1), then continue.',
+	'Voir https://example.test/a et continuer.',
+	'参照先は https://example.test/a です。',
+] as $source ) {
+	$map = [];
+	$payload = ( new ReflectionMethod( SWQ_AI_Translation_Pipeline::class, 'protect_urls' ) )->invokeArgs( null, [ $source, &$map ] );
+	$check( ! is_wp_error( $payload ) && count( $map ) === 1, 'protect ' . $source );
+	$check( $invoke( 'restore_checked_urls', $payload, $map ) === $source, 'exact boundary ' . $source );
+}
+$token = array_key_first( $map );
+$check( $invoke( 'restore_checked_urls', 'See' . $token . 'here', $map ) === 'See https://example.test/a here', 'separate adjoining Latin prose' );
+$check( is_wp_error( $invoke( 'restore_checked_urls', '参照' . $token . '）/path', $map ) ), 'ambiguous translated suffix remains blocked' );
+
+$body = '<!-- wp:paragraph --><p>选择的是www.example.test），在右侧 <a href="https://example.test/a?x=1">继续</a></p><!-- /wp:paragraph -->'
+	. '<!-- wp:image --><figure><img src="https://example.test/image.png" alt="选择的是www.example.test），在右侧"></figure><!-- /wp:image -->';
+$protected = $invoke( 'protect_content', $body, false, 'ja' );
+$check( ! is_wp_error( $protected ), 'paragraph and image preflight' );
+$payload = $protected['payload'];
+$tokens = $invoke( 'url_tokens_in_order', $payload );
+$check( $tokens === [ 'SWQURL000001END', 'SWQURL000002END' ], 'separate tokens for repeated host' );
+$restored = $invoke( 'restore_checked_urls', $payload, $protected['map'] );
+$check( ! is_wp_error( $restored ) && substr_count( $restored, 'www.example.test' ) === 2, 'paragraph and alt URL round trip' );
+$check( $invoke( 'history_url_candidate_valid', $body, $protected, $payload, 'ja' ), 'complete Gutenberg restoration' );
+foreach ( [
+	str_replace( $tokens[0], '', $payload ),
+	str_replace( $tokens[0], $tokens[0] . ' ' . $tokens[0], $payload ),
+	strtr( $payload, [ $tokens[0] => $tokens[1], $tokens[1] => $tokens[0] ] ),
+	str_replace( $tokens[0], 'www.other.test', $payload ),
+	str_replace( 'https://example.test/a?x=1', 'https://example.test/a?x=2', $payload ),
+] as $bad ) {
+	$check( is_wp_error( $invoke( 'validate_exact_urls', $payload, $bad ) ), 'reject URL count, order or value drift' );
+}
+foreach ( [ 'ahttps://host.test/x', 'https://host.test/x,', 'https://host.test/路径、说明', 'http:///x', 'https://host.test/%zz', '//internal/path', 'www.example.test），在右侧', '选择www.example.test）/path' ] as $source ) {
 	$check( ! empty( $invoke( 'url_inventory', $source )['issues'] ), 'ambiguous ' . $source );
 }
 $block = static function ( string $code ): string {

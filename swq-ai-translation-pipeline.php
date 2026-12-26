@@ -3351,6 +3351,11 @@ REGEX;
 			$prefix = preg_match( '/[\p{L}\p{N}_]\z/u', $left ) && ! preg_match( '/SWQ(?!URL)[A-Z]+\d{6}END\z/', $left ) ? ' ' : '';
 			$suffix = preg_match( '/\A[\p{L}\p{N}.,;!?:\/#&=%_~+\-、。，；！？：]/u', $right ) && ! preg_match( '/\ASWQ(?!URL)[A-Z]+\d{6}END/', $right ) ? ' ' : '';
 			if ( preg_match( '/\A[，。；！？、]/u', $right ) && preg_match( '/\p{Han}\z/u', $left ) ) { $prefix = ''; $suffix = ''; }
+			// A space before a URI can make the following closing punctuation
+			// ambiguous. Keep the adjacent Han context for the strict re-scan.
+			if ( ' ' === $prefix && preg_match( '/\p{Han}\z/u', $left ) && preg_match( '/\A[）》】」』”’»](?=\S)/u', $right ) ) {
+				$prefix = '';
+			}
 			if ( preg_match( '~^(?:https?|ftp)://$~iD', $map[$token] ) && preg_match( '/\A[.,;!?、。，；！？：]/u', $right ) ) { $suffix = ''; }
 			$payload = substr_replace( $payload, $prefix . $map[$token] . $suffix, $offset, strlen( $token ) );
 		}
