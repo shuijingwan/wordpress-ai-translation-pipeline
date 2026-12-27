@@ -224,3 +224,53 @@ foreach ( [ 'ws://host.test:8443/path?x=1&y=2', 'wss://node.example.test/graphql
 		$check( is_wp_error( $invoke( 'validate_exact_urls', $line, $bad ) ), 'WebSocket protocol, host and query mandatory' );
 	}
 }
+
+// Code Block Pro stores a logical example and three rendered copies.
+$example_block = static function ( string $text ): string {
+	$html = '<pre class="shiki"><code><span class="line"><span style="color: #000000">'
+		. htmlspecialchars( $text, ENT_QUOTES, 'UTF-8', false ) . '</span></span></code></pre>';
+	$attrs = serialize_block_attributes( [ 'language' => 'plaintext', 'code' => $text, 'codeHTML' => $html ] );
+	return '<!-- wp:kevinbatdorf/code-block-pro ' . $attrs . ' --><textarea class="code-block-pro-copy-button-textarea">'
+		. $text . '</textarea>' . $html . '<!-- /wp:kevinbatdorf/code-block-pro -->';
+};
+$examples = [
+	"SWQPLAINSTART000001END\n这里是正文\nSWQPLAINSTOP000001END" => [ '这里是正文', 'ここは本文です' ],
+	"预期：\nSWQSTRUCT000018END\n\n实际：\nSWQSTRUCT00018END" => [ '预期：', 'Expected:' ],
+	'示例：SWQHTML000001END、SWQHTML00001END、SWQHTML000001end、SWQHTML 000001 END、SWQHTML000 001END。' => [ '示例：', 'Beispiel:' ],
+	'示例地址：https://example.test/&lt;path>' => [ '示例地址：', 'Example URL: ' ],
+];
+foreach ( $examples as $text => [ $source_label, $target_label ] ) {
+	$source = $example_block( $text );
+	$p = $invoke( 'protect_content', $source, false, 'ja' );
+	$check( ! is_wp_error( $p ) && count( $p['plain_regions'] ) === 1, 'example prose stays editable' );
+	$check( str_contains( $p['payload'], $source_label ) && ! str_contains( $p['payload'], 'SWQSTRUCT00018END' ), 'label exposed and misspelling hidden' );
+	$translated = str_replace( $source_label, $target_label, $p['payload'] );
+	$check( $invoke( 'history_url_candidate_valid', $source, $p, $translated, 'ja' ), 'translated examples keep their protected anchors' );
+	$rebuilt = $invoke( 'restore_translatable_regions', $translated, $p['plain_regions'], [] );
+	$full = $invoke( 'expand_article_map', $rebuilt, $p['map'], $p['examples'] );
+	$code = parse_blocks( $full )[0]['attrs']['code'];
+	$check( str_replace( $source_label, $target_label, $text ) === $code, 'preserve exact logical literals, including malformed examples' );
+	$check( true === $invoke( 'validate_client_content', $source, $full, 'ja' ), 'translated client example accepted' );
+	preg_match_all( '/SWQHTML[0-9]{6}END/', $translated, $marks );
+	$anchor = $marks[0][0];
+	$check( ! str_contains( $text, $anchor ), 'allocated anchor does not collide with source' );
+	foreach ( [ '', $anchor . $anchor, 'SWQHTML900000END', $anchor . 'SWQSTRUCT000007END', $anchor . "\n" ] as $bad ) {
+		$check( ! $invoke( 'history_url_candidate_valid', $source, $p, str_replace( $anchor, $bad, $translated ), 'ja' ), 'missing, duplicated, foreign or moved example refused' );
+	}
+	if ( isset( $marks[0][1] ) ) {
+		$other = $marks[0][1];
+		$check( ! $invoke( 'history_url_candidate_valid', $source, $p, strtr( $translated, [ $anchor => $other, $other => $anchor ] ), 'ja' ), 'exchanged example anchors refused' );
+	}
+	if ( str_contains( $text, '&lt;' ) ) {
+		$check( is_wp_error( $invoke( 'validate_client_content', $source, str_replace( 'path', 'slug', $full ), 'ja' ) ), 'altered URI template refused' );
+		$check( is_wp_error( $invoke( 'validate_client_content', $source, str_replace( 'example.test', 'another.test', $full ), 'ja' ) ), 'changed URI template host refused' );
+	}
+}
+foreach ( [
+	"说明\nSWQSTRUCT000001END",
+	"示例：https://host.test/SWQSTRUCT000001END、SWQSTRUCT00001END",
+	"SWQPLAINSTART000001END\n说明\nSWQPLAINSTOP000002END",
+	"示例：https://host.test/&lt;path>另一段",
+] as $unsafe ) {
+	$check( is_wp_error( $invoke( 'protect_content', $example_block( $unsafe ) ) ), 'unproven marker or URL boundaries still blocked' );
+}

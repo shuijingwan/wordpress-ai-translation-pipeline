@@ -1559,7 +1559,9 @@ final class SWQ_AI_Translation_Pipeline {
 				return new WP_Error( 'swq_client_protected_content_drift', 'The client translation changed protected code or fixed content.' );
 			}
 		}
-		if ( self::client_protected_signature( $protected_source ) !== self::client_protected_signature( $protected_value ) ) {
+		if ( $protected_source['examples'] !== $protected_value['examples']
+			|| array_column( $protected_source['plain_regions'], 'template_shape' ) !== array_column( $protected_value['plain_regions'], 'template_shape' )
+			|| self::client_protected_signature( $protected_source ) !== self::client_protected_signature( $protected_value ) ) {
 			return new WP_Error( 'swq_client_protected_content_drift', 'The client translation moved, added or removed protected content.' );
 		}
 		foreach ( $protected_source['alt_regions'] as $index => $region ) {
@@ -2824,6 +2826,10 @@ final class SWQ_AI_Translation_Pipeline {
 				break;
 			}
 		}
+		$has_examples = (bool) array_filter( array_column( $plain_regions, 'example_layout' ) );
+		if ( $has_examples ) {
+			$full_prompt .= "\nInside Plaintext, SWQHTML tokens stand for literal examples. Copy each token once on the same line in the same order. Translate the surrounding prose and labels. Keep the colon after each label.";
+		}
 		if ( self::url_tokens_in_order( $payload ) ) { $full_prompt .= "\n" . self::URL_TOKEN_RULE; }
 		self::$state = [
 			'active'          => true,
@@ -2915,6 +2921,12 @@ final class SWQ_AI_Translation_Pipeline {
 			: [];
 		if ( ! self::url_token_sequence_valid( $payload, $translated_payload ) ) {
 			return self::history_url_response_error( $content, $protected, $translated_payload, $to, $state, $raw_model_response );
+		}
+
+		// In tutorials about the token syntax, inferring a missing or malformed
+		// token could silently rewrite an example. Require an exact inventory.
+		if ( $has_examples && ! self::protected_token_sequence_is_strictly_valid( $translated_payload, $expected_tokens ) ) {
+			return self::plaintext_structure_error( 'swq_full_article_plaintext_boundary_drift', 'The model changed a protected example anchor.' );
 		}
 
 		// Apply only unambiguous token repairs that pass the full strict validation.
@@ -3558,8 +3570,76 @@ REGEX;
 		return true;
 	}
 
-	/** Literal examples are allowed only inside immutable code. Never expose a
-	 * source marker to the model or reinterpret it in a second expansion. */
+	/** Include deliberately misspelled and spaced examples, but never match across lines. */
+	private const EXAMPLE_MARKER = '~SWQ(?:TRANSLATIONTAILGUARDEND|(?:BLOCK|INLINE|URL|HTML|STRUCT|PARARUNSTART|PARARUNSTOP|PLAINSTART|PLAINSTOP|ALTSTART|ALTSTOP)(?:[ \t]*[0-9](?:[ \t]*[0-9])*[ \t]*END)?)~i';
+
+	/** A paired region or a correct/incorrect spelling comparison is evidence
+	 * of an authored example. A lone leaked control token still fails closed. */
+	private static function mixed_marker_example( string $text ): bool {
+		if ( ! preg_match( self::PROTECTED_TOKEN_REGEX, $text ) || self::plaintext_is_transcript( $text )
+			|| str_contains( $text, "\x60\x60\x60" )
+			|| ! preg_match( '/\p{L}/u', preg_replace( self::EXAMPLE_MARKER, '', $text ) ) ) {
+			return false;
+		}
+		// Keep command/log lines and URI components out of this mechanism.
+		foreach ( preg_split( '/\R/u', $text ) as $line ) {
+			if ( self::plaintext_machine_line( $line ) ) { return false; }
+		}
+		$probe = preg_replace( self::EXAMPLE_MARKER, 'SWQLITERALPROBE', $text );
+		$inventory = self::url_inventory( $probe );
+		if ( $inventory['issues'] ) { return false; }
+		foreach ( $inventory['urls'] as $url ) {
+			if ( str_contains( $url['value'], 'SWQLITERALPROBE' ) ) { return false; }
+		}
+		if ( preg_match( '/SWQ(PLAIN|ALT|PARARUN)START([0-9]{6})END.+?SWQ\1STOP\2END/s', $text ) ) {
+			return true;
+		}
+		preg_match_all( self::EXAMPLE_MARKER, $text, $matches );
+		foreach ( $matches[0] as $example ) {
+			$compact = strtoupper( str_replace( [ ' ', "\t" ], '', $example ) );
+			if ( preg_match( '/^(SWQ[A-Z]+)([0-9]{1,6})END$/D', $compact, $parts ) ) {
+				$exact = sprintf( '%s%06dEND', $parts[1], $parts[2] );
+				if ( $exact !== $example && in_array( $exact, $matches[0], true ) ) { return true; }
+			}
+		}
+		return false;
+	}
+
+	/** Keep line boundaries, order and editable text on either side of literals. */
+	private static function example_layout( string $text ): array {
+		$layout = [];
+		foreach ( preg_split( '/\R/u', $text ) as $line ) {
+			$parts = preg_split( '/(SWQHTML[0-9]{6}END)/', $line, -1, PREG_SPLIT_DELIM_CAPTURE );
+			foreach ( $parts as $i => $value ) {
+				if ( 0 === $i % 2 ) { $parts[$i] = '' !== trim( $value ); }
+			}
+			$layout[] = $parts;
+		}
+		return $layout;
+	}
+
+	/** A single labelled URI template can have different entity spellings
+	 * in JSON, highlighted HTML and clipboard text. Never trim or re-encode
+	 * the placeholder. Only the simple human label is eligible for editing. */
+	private const TEMPLATE_LABEL = '[\p{L}\p{M}][\p{L}\p{M}\p{N} ]{0,95}[:：] *';
+
+	private static function labelled_template( string $block, string $text ): ?array {
+		if ( ! preg_match( '~^(' . self::TEMPLATE_LABEL . ')(https?://[a-z0-9.-]+/[a-z0-9_/-]*)(&lt;[a-z][a-z0-9_-]*>)$~iuD', $text, $m ) ) {
+			return null;
+		}
+		$attributes = self::code_block_pro_attributes( $block );
+		$rendered = $m[2] . substr( $m[3], 0, -1 ) . '&gt;';
+		if ( ( $attributes['code'] ?? null ) !== $text || substr_count( $block, $m[1] . $m[2] ) !== 4
+			|| ! str_contains( $attributes['codeHTML'] ?? '', '>' . $m[1] . $rendered . '</span>' )
+			|| ! str_contains( $block, '>' . $text . '</textarea>' )
+			|| ! str_contains( $block, '>' . $m[1] . $rendered . '</span>' ) ) {
+			return null;
+		}
+		return [ 'label' => $m[1], 'prefix' => $m[2], 'literal' => $m[2] . $m[3] ];
+	}
+
+	/** Immutable blocks are checked in full. In editable examples compare
+	 * every literal copy in attributes, clipboard text and highlighted HTML. */
 	private static function code_examples( string $text ): ?array {
 		if ( ! preg_match( self::PROTECTED_TOKEN_REGEX, $text ) && ! str_contains( $text, self::TRANSLATION_TAIL_GUARD ) ) {
 			return [];
@@ -3568,8 +3648,17 @@ REGEX;
 		$remaining = self::replace_code_block_pro( $text, static function ( string $block ) use ( &$examples ): string {
 			if ( preg_match( self::PROTECTED_TOKEN_REGEX, $block ) || str_contains( $block, self::TRANSLATION_TAIL_GUARD ) ) {
 				$plain = self::extract_plaintext_code_block_pro_text( $block );
-				if ( null !== $plain && self::contains_cjk_text( $plain ) ) { return $block; }
-				$examples[] = $block;
+				if ( null !== $plain && self::mixed_marker_example( $plain ) ) {
+					preg_match_all( self::EXAMPLE_MARKER, $plain, $logical );
+					preg_match_all( self::EXAMPLE_MARKER, $block, $copies );
+					if ( ! $copies[0] || array_unique( array_chunk( $copies[0], count( $logical[0] ) ), SORT_REGULAR ) !== [ $logical[0] ] ) {
+						return $block;
+					}
+					$examples[] = $copies[0];
+				} else {
+					if ( null !== $plain && self::contains_cjk_text( $plain ) ) { return $block; }
+					$examples[] = $block;
+				}
 			}
 			return "\n";
 		} );
@@ -3626,9 +3715,10 @@ REGEX;
 			return $token;
 		};
 
-		$replace_html = static function ( string $html ) use ( &$map, &$html_index ): string {
-			$html_index++;
-			$token = sprintf( 'SWQHTML%06dEND', $html_index );
+		$replace_html = static function ( string $html ) use ( &$map, &$html_index, $content, $examples ): string {
+			do {
+				$token = sprintf( 'SWQHTML%06dEND', ++$html_index );
+			} while ( $examples && str_contains( $content, $token ) );
 			$map[ $token ] = $html;
 			return $token;
 		};
@@ -3645,14 +3735,29 @@ REGEX;
 			string $source_text,
 			string $type,
 			bool $preserve_source = false
-		) use ( &$plain_regions, &$plain_index, $replace_block ): string {
+		) use ( &$plain_regions, &$plain_index, $replace_block, $replace_html ): string {
 			$fixed_lines = [];
 			$visible = rtrim( $source_text, "\r\n" );
-			$has_prose = self::contains_cjk_text( $source_text );
+			$mixed = 'code_block_pro' === $type && self::mixed_marker_example( $source_text );
+			$template = 'code_block_pro' === $type ? self::labelled_template( $original, $source_text ) : null;
+			$has_prose = $mixed || $template || self::contains_cjk_text( $source_text );
+			$layout = [];
+			if ( $template ) {
+				$preserve_source = false;
+				$template['token'] = $replace_html( $template['literal'] );
+				$visible = $template['label'] . $template['token'];
+				$layout = self::example_layout( $visible );
+			} elseif ( $mixed ) {
+				$preserve_source = false;
+				// These anchors survive block serialization. Expand only once
+				// afterwards so a quoted SWQSTRUCT cannot address the map.
+				$visible = preg_replace_callback( self::EXAMPLE_MARKER, static fn( $m ) => $replace_html( $m[0] ), $visible );
+				$layout = self::example_layout( $visible );
+			}
 			if ( self::plaintext_is_transcript( $source_text ) || ( $preserve_source && str_contains( $source_text, "\x60\x60\x60" ) ) ) {
 				return $replace_block( [ $original ] );
 			}
-			if ( ! $preserve_source && $has_prose ) {
+			if ( ! $template && ! $mixed && ! $preserve_source && $has_prose ) {
 				// Protect fences before the outer Markdown pass inserts anchors
 				// into an editable Plaintext region.
 				$visible = preg_replace_callback( '~^[ \t]*\x60{3}[^\r\n]*\R.*?^[ \t]*\x60{3}[ \t]*(?=\R|$)~msu', static function ( array $match ) use ( &$fixed_lines, $replace_block ): string {
@@ -3693,6 +3798,9 @@ REGEX;
 				'type'            => $type,
 				'preserve_source' => $preserve_source,
 				'fixed_lines'     => $fixed_lines,
+				'example_layout'  => $layout,
+				'template'        => $template,
+				'template_shape'  => $template ? str_replace( $template['label'] . $template['prefix'], $template['prefix'], $original ) : null,
 			];
 
 			return $start_token . "\n" . $visible . "\n" . $stop_token;
@@ -3738,7 +3846,8 @@ REGEX;
 			$payload,
 			static function ( string $block ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
 				$text = self::extract_plaintext_code_block_pro_text( $block );
-				if ( null === $text || preg_match( self::PROTECTED_TOKEN_REGEX, $block ) || str_contains( $block, self::TRANSLATION_TAIL_GUARD ) ) {
+				if ( null === $text || ( ! self::mixed_marker_example( $text )
+					&& ( preg_match( self::PROTECTED_TOKEN_REGEX, $block ) || str_contains( $block, self::TRANSLATION_TAIL_GUARD ) ) ) ) {
 					return $replace_block( [ $block ] );
 				}
 				return $make_plain_region(
@@ -3890,7 +3999,7 @@ REGEX;
 
 		if ( $examples ) {
 			$counts = array_count_values( $map );
-			foreach ( array_count_values( $examples ) as $example => $count ) {
+			foreach ( array_count_values( array_filter( $examples, 'is_string' ) ) as $example => $count ) {
 				if ( $count !== ( $counts[$example] ?? 0 ) ) {
 					return new WP_Error( 'swq_full_article_token_collision', 'A literal marker is outside immutable code.' );
 				}
@@ -4447,6 +4556,13 @@ REGEX;
 
 			$fixed = $region['fixed_lines'] ?? [];
 			$remaining = $translated_text;
+			if ( ! empty( $region['example_layout'] ) ) {
+				$remaining = preg_replace( '/SWQHTML[0-9]{6}END/', '', $remaining );
+				if ( self::example_layout( $translated_text ) !== $region['example_layout']
+					|| preg_match( self::EXAMPLE_MARKER, preg_replace( '/SWQURL[0-9]{6}END/', '', $remaining ) ) ) {
+					return self::plaintext_structure_error( 'swq_full_article_plaintext_boundary_drift', 'A literal example changed or crossed a line boundary.' );
+				}
+			}
 			foreach ( $fixed as $token => $line ) {
 				if ( 1 !== preg_match_all( '/^' . $token . '\r?$/m', $translated_text ) ) {
 					return self::plaintext_structure_error( 'swq_full_article_plaintext_boundary_drift', 'A fixed Plaintext line was removed, duplicated or joined to prose.' );
@@ -4505,6 +4621,15 @@ REGEX;
 		);
 		if ( is_wp_error( $translated_text ) ) {
 			return $translated_text;
+		}
+
+		if ( ! empty( $region['template'] ) ) {
+			$t = $region['template'];
+			if ( ! preg_match( '~^(' . self::TEMPLATE_LABEL . ')' . $t['token'] . '$~uD', $translated_text, $m ) ) {
+				return self::plaintext_structure_error( 'swq_full_article_plaintext_boundary_drift', 'A labelled template lost its original boundary.' );
+			}
+			$rebuilt = str_replace( $t['label'] . $t['prefix'], $m[1] . $t['prefix'], $original );
+			return substr_replace( $payload, $rebuilt, $match['offset'], $match['length'] );
 		}
 
 		$translated_text = strtr( $translated_text, $region['fixed_lines'] ?? [] );
