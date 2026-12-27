@@ -23,9 +23,11 @@ $submit = static function ( int $id ) {
 	return $result['tasks'][$id]['task_key'];
 };
 update_option( 'slytranslate_new_post', '0' );
+$encoded = 'https://example.test/v1/%2Fpkg?q=a%20b#part%25';
 $history = [];
 foreach ( [ 'first', 'second', 'third' ] as $label ) {
 	$id = source_post( 'history-' . $label );
+	wp_update_post( [ 'ID' => $id, 'post_title' => '技术文章标题 ' . $encoded ] );
 	wp_set_object_terms( $id, [], 'series' );
 	wp_update_post( [ 'ID' => $id, 'post_status' => 'publish', 'edit_date' => true, 'post_date' => '1997-01-01 12:00:00', 'post_date_gmt' => '1997-01-01 12:00:00' ] );
 	$history[] = $id;
@@ -61,13 +63,17 @@ check( $first === $submit( $other ), 'duplicate admission reuses durable task' )
 check( is_wp_error( $coordinator::submit_ordinary( $history[0], 'ja', [] ) ), 'history-owned source cannot be admitted again' );
 $new = source_post( 'priority' );
 wp_set_object_terms( $new, [], 'series' );
-wp_update_post( [ 'ID' => $new, 'post_status' => 'publish' ] );
+wp_update_post( [ 'ID' => $new, 'post_title' => '技术文章标题 ' . $encoded, 'post_status' => 'publish' ] );
 $auto_key = 'swq_ml_auto_task_post_' . $new;
 $coordinator::history_tick( $target );
 check( $run['job_id'] === $coordinator::history_run_status( $target )['job_id'] && 'pending' === $state( $first )['status'], 'no preemption or second native worker' );
 $dispatch( $run['job_id'], $history[0] );
 check( 'queued' === $state( $auto_key )['status'] && 'pending' === $state( $first )['status'], 'new publication takes next boundary' );
 $dispatch( $state( $auto_key )['job_id'], $new );
+foreach ( [ 'history' => $history[0], 'automatic' => $new ] as $route => $source ) {
+	$translated = pll_get_post( $source, $target );
+	check( 'publish' === get_post_status( $translated ) && '技術記事のタイトル ' . $encoded === get_post_field( 'post_title', $translated, 'raw' ), "$route publication preserves encoded URL" );
+}
 $coordinator::history_tick( $target );
 check( 'queued' === $state( $first )['status'] && 'pending' === $state( $second )['status'], 'FIFO follows insertion order, not article ID' );
 $run = get_option( 'swq_ml_history_run_ja' );

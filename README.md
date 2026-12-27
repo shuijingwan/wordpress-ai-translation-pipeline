@@ -100,6 +100,14 @@ P3 收尾基于 `eebe93a0980de0737e25a83327898c4f943e8b7c`，通用提示词强�
 
 **历史调度收口**。4723 的标题使用文字端口占位符，触发 `invalid_authority`。将模板改写为“HTTP 地址（服务代号.命名空间:端口）”后，标题、摘要和完整正文通过正式预检。2026-12-26 仅执行一次 `wp swq multilingual history-run resume --target=ja`，原计划从 434/1575 继续。自然 Cron 于北京时间 18:41:40 发布 [4723 的日语译文 29452](https://ja.shuijingwanwq.com/2021/02/08/29452/)，18:46:25 发布 [4734 的日语译文 29454](https://ja.shuijingwanwq.com/2021/02/19/29454/)。两篇均通过正式发布验收，正文哈希、日期和关联与记录一致。计划范围及原 434 条完成记录保持完整，下一篇 4742 自然入队。
 
+### 标题和字符串元数据中的 URL 编码
+
+流水线 `2026.12.27.1` 在历史翻译、新文章自动翻译、覆盖和客户端应用时复用同一套保存检查。WordPress 的 `sanitize_text_field()` 会删除形如 `%2F` 的字节编码。SlyTranslate 的 Polylang 适配器在保存标题和字符串元数据时调用它，注册的元数据清洗器还可能再次过滤。
+
+流水线先校验原文与译文的 URL 值、顺序及边界。仅在已确认的可见 URL 片段中临时保护合法编码的百分号，保持十六进制大小写、参数、片段和相邻诊断文字。正常文本清洗和注册的元数据过滤器照常执行。临时标记只用于本次保存，不进入提示词或请求回执。保存后回读受保护字段，与预先清洗并校验的值逐字节比较。若写入结果有差异，任务返回 `swq_text_persistence_failed`，应检查已有目标后再决定如何处理。
+
+[编码与保存集成测试](tests/translation-percent-url-integration.php) 使用标记为本地测试的独立 WordPress、Polylang、SlyTranslate、Yoast 和模拟 HTTP 传输，直接核对数据库中的标题和 SEO 元数据。使用 P1 准备好的全新隔离库，运行 `php tests/translation-percent-url-integration.php /path/to/local-fixture`。在另一份新隔离库运行 [调度测试](tests/translation-scheduler-integration.php) 可验证原生历史队列和新文章自动发布。第三方适配器或元数据注册方式变化时，升级前需重跑这两项。
+
 ## 博客链接清理插件兼容性
 
 博客链接清理 MU Plugin 的正式源码、独立测试、安装说明和生产部署记录已迁至公开的 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 仓库。独立仓库初始提交为 [2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3](https://github.com/shuijingwan/wordpress-blog-link-sanitizer/commit/2a1cdfd4bb202f014f5c8b7045544c519a7bc9e3)。源自本仓库的原始提交为 [b578ca7c409ace38b4a2307eb93efe10856aa5fd](https://github.com/shuijingwan/wordpress-ai-translation-pipeline/commit/b578ca7c409ace38b4a2307eb93efe10856aa5fd)。正式插件版本仍为 `2026.12.19.1`，原提交、独立仓库远端及只读核验的生产文件 SHA-256 均为 `069b7e83545d2790292abb730fb595df8fb7d71d7d0fd564ffe71152684144d8`。本次仓库归属调整未执行生产部署。

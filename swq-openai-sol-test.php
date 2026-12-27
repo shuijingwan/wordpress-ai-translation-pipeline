@@ -36,7 +36,15 @@ namespace {
 	function sanitize_text_field( $value ): string {
 		// Model WordPress's relevant save-time text sanitization, including
 		// percent-encoded octets removed from title and meta values.
-		return trim( preg_replace( '/%[a-f0-9]{2}/i', '', strip_tags( (string) $value ) ) );
+		$clean = trim( preg_replace( '/%[a-f0-9]{2}/i', '', strip_tags( (string) $value ) ) );
+		return apply_filters( 'sanitize_text_field', $clean, $value );
+	}
+	function wp_slash( $value ) { return addslashes( $value ); }
+	function wp_unslash( $value ) { return stripslashes( $value ); }
+	function get_post_type( $id ) { return 'post'; }
+	function has_filter( $tag ) { return ! empty( $GLOBALS['test_filters'][ $tag ] ); }
+	function sanitize_meta( $key, $value, $type, $subtype ) {
+		return apply_filters( 'sanitize_post_meta_' . $key, $value, $key, $type, $subtype );
 	}
 	function sanitize_key( $value ): string { return preg_replace( '/[^a-z0-9_-]/', '', strtolower( (string) $value ) ); }
 	function absint( $value ): int { return abs( (int) $value ); }
@@ -284,6 +292,14 @@ namespace SlyTranslate {
 			];
 		}
 		public static function apply_single( $input ) {
+			foreach ( $input['translations'] as $unit ) {
+				$id = $unit['id'];
+				if ( 'title' === $id ) {
+					$input['saved'][ $id ] = sanitize_text_field( $unit['translated'] );
+				} elseif ( str_starts_with( $id, 'meta:' ) ) {
+					$input['saved'][ $id ] = sanitize_meta( substr( $id, 5 ), wp_unslash( sanitize_text_field( $unit['translated'] ) ), 'post', 'post' );
+				}
+			}
 			self::$applied[] = $input;
 			return new \WP_Error( 'offline_apply_checkpoint', 'Validated package captured before any database operation.' );
 		}
@@ -533,15 +549,25 @@ namespace {
 	SlyTranslate\ClientTranslationWorkflowService::$units[1]['source'] .= ' https://example.test/?tag=a%2Fb';
 	foreach ( [ true, false ] as $translate_title ) {
 		$result = run_sol_job( 'gpt-6.2-sol', $translate_title );
+		$saved = SlyTranslate\ClientTranslationWorkflowService::$applied[0]['saved']['title'] ?? '';
+		check_sol( 'offline_apply_checkpoint' === $result->get_error_code() && str_ends_with( $saved, ' https://example.test/?tag=a%2Fb' ),
+			'encoded URLs survive native title cleaning with and without translation' );
+	}
+	$drift = static fn( $text ) => str_replace( '%2F', '/', $text );
+	add_filter( 'sanitize_text_field', $drift );
+	try {
+		$result = run_sol_job();
 		check_sol( 'swq_field_translation_failed' === $result->get_error_code() && str_contains( $result->get_error_message(), 'swq_openai_url_drift' )
 			&& [] === SlyTranslate\ClientTranslationWorkflowService::$applied
-			&& [] === array_filter( OfflineSolBuilder::$sent, static fn( array $request ): bool => $request['is_body'] ), 'title URLs cannot be altered by existing save sanitization, including when title translation is disabled' );
+			&& [] === array_filter( OfflineSolBuilder::$sent, static fn( array $request ): bool => $request['is_body'] ), 'a sanitizer changing a URL still blocks before the body request and apply' );
+	} finally {
+		remove_filter( 'sanitize_text_field', $drift );
 	}
 	SlyTranslate\ClientTranslationWorkflowService::$units[1]['source'] = '技术文章';
 	SlyTranslate\ClientTranslationWorkflowService::$units[] = [ 'id' => 'meta:description', 'field' => 'meta', 'source' => '文章摘要 https://example.test/?tag=a%2Fb' ];
 	$result = run_sol_job();
-	check_sol( 'swq_field_translation_failed' === $result->get_error_code() && str_contains( $result->get_error_message(), 'swq_openai_url_drift' )
-		&& [] === SlyTranslate\ClientTranslationWorkflowService::$applied, 'string meta URLs cannot be altered by existing save sanitization' );
+	$saved = SlyTranslate\ClientTranslationWorkflowService::$applied[0]['saved']['meta:description'] ?? '';
+	check_sol( 'offline_apply_checkpoint' === $result->get_error_code() && str_ends_with( $saved, ' https://example.test/?tag=a%2Fb' ), 'encoded string meta survives native cleaning' );
 	array_pop( SlyTranslate\ClientTranslationWorkflowService::$units );
 	$result = run_sol_job( 'glm-5.3' );
 	$glm_requests = OfflineSolBuilder::$sent;

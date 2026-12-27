@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.22.1
+ * Version: 2026.12.27.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -1191,6 +1191,7 @@ final class SWQ_AI_Translation_Pipeline {
 		 * significant when the translated package is persisted.
 		 */
 		$ordered_units = array_merge( $non_content_units, $content_units );
+		$adapter_fields = [];
 
 		foreach ( $ordered_units as $unit ) {
 			if ( self::translation_cancelled() ) {
@@ -1259,11 +1260,9 @@ final class SWQ_AI_Translation_Pipeline {
 			if ( is_wp_error( $translated ) ) {
 				return $translated;
 			}
-			// PolylangAdapter sanitizes titles and string meta on apply. Reject
-			// URLs that this existing operation would alter (e.g. percent escapes)
-			// before any article is created or updated, including skipped titles.
+			// Verify native text sanitization before the full article request, even for skipped titles.
 			if ( in_array( $field, [ 'title', 'meta' ], true ) ) {
-				$urls = self::validate_exact_urls( $source, sanitize_text_field( (string) $translated ) );
+				$urls = self::prepare_adapter_text( $source, (string) $translated, $id, $adapter_fields, $post_id );
 				if ( is_wp_error( $urls ) ) {
 					return self::wrap_field_error( $urls, $post_id, $field, $id, $source, (string) $translated );
 				}
@@ -1284,7 +1283,7 @@ final class SWQ_AI_Translation_Pipeline {
 			return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
 		}
 		SlyTranslate\TranslationProgressTracker::mark_phase( 'saving' );
-		$result = self::apply_validated_package( $prepared, $translations, $validated_translated_content );
+		$result = self::apply_validated_package( $prepared, $translations, $validated_translated_content, $adapter_fields );
 		if ( ! is_wp_error( $result ) ) {
 			SlyTranslate\TranslationProgressTracker::complete_phase( 'saving' );
 			SlyTranslate\TranslationProgressTracker::set_progress( 'done' );
@@ -1521,6 +1520,7 @@ final class SWQ_AI_Translation_Pipeline {
 			return new WP_Error( 'swq_client_incomplete_units', 'The supplied translations must cover every prepared source unit.' );
 		}
 		$content = '';
+		$adapter_fields = [];
 		foreach ( $prepared['units'] as $unit ) {
 			$id = $unit['id'];
 			$source = (string) $unit['source'];
@@ -1531,14 +1531,14 @@ final class SWQ_AI_Translation_Pipeline {
 			} else {
 				$validation = self::validate_field_value( $source, $value, $prepared['target_language'], $unit['field'], $id, $post_id );
 				if ( ! is_wp_error( $validation ) && in_array( $unit['field'], [ 'title', 'meta' ], true ) ) {
-					$validation = self::validate_exact_urls( $source, sanitize_text_field( $value ) );
+					$validation = self::prepare_adapter_text( $source, $value, $id, $adapter_fields, $post_id );
 				}
 			}
 			if ( is_wp_error( $validation ) ) {
 				return $validation;
 			}
 		}
-		return self::with_translation_model( $input, static fn() => self::apply_validated_package( $prepared, $input['translations'], $content ) );
+		return self::with_translation_model( $input, static fn() => self::apply_validated_package( $prepared, $input['translations'], $content, $adapter_fields ) );
 	}
 
 	private static function validate_client_content( string $source, string $value, string $to ) {
@@ -1621,8 +1621,89 @@ final class SWQ_AI_Translation_Pipeline {
 		return $summary;
 	}
 
+	/**
+	 * PolylangAdapter calls sanitize_text_field() on titles and scalar meta.
+	 * Mask only the percent signs of validated URL octets, never tags, text,
+	 * separators or whole URLs. Keep these local markers out of model requests.
+	 */
+	private static function prepare_adapter_text( string $source, string $value, string $id, array &$fields, int $post_id ) {
+		$marker = '';
+		$masked = $value;
+		if ( preg_match( '/%[a-f0-9]{2}/i', $value ) ) {
+			$valid = self::validate_exact_urls( $source, $value );
+			if ( is_wp_error( $valid ) ) { return $valid; }
+			foreach ( array_reverse( self::url_inventory( $value )['urls'] ) as $span ) {
+				if ( ! $span['protect'] || ! str_contains( $span['value'], '%' ) ) { continue; }
+				if ( '' === $marker ) {
+					do { $marker = 'SWQPCT' . bin2hex( random_bytes( 16 ) ) . 'END'; } while ( str_contains( $value, $marker ) );
+				}
+				$replacement = preg_replace( '/%(?=[a-f0-9]{2})/i', $marker, $span['value'] );
+				$masked = substr_replace( $masked, $replacement, $span['offset'], strlen( $span['value'] ) );
+			}
+		}
+		if ( '' === $marker ) {
+			return self::validate_exact_urls( $source, sanitize_text_field( $value ) );
+		}
+
+		// The adapter slashes post fields itself, but passes meta directly to
+		// update_post_meta(), which unslashes it before storage.
+		$meta = str_starts_with( $id, 'meta:' );
+		$input = $meta ? wp_slash( $masked ) : $masked;
+		$hook = 'sanitize_text_field';
+		$clean = self::with_adapter_escapes( [ compact( 'input', 'marker', 'hook' ) ], static fn() => sanitize_text_field( $input ) );
+		$expected = $meta ? wp_unslash( $clean ) : $clean;
+		$valid = self::validate_exact_urls( $source, $expected );
+		if ( is_wp_error( $valid ) ) { return $valid; }
+		if ( $meta ) {
+			$key = substr( $id, 5 );
+			$type = get_post_type( $post_id );
+			$hook = 'sanitize_post_meta_' . $key;
+			$subtype = $hook . '_for_' . $type;
+			if ( $type && has_filter( $subtype ) ) { $hook = $subtype; }
+		}
+		$field = compact( 'input', 'marker', 'expected', 'hook' );
+		if ( $meta ) {
+			// Exercise the same registered sanitizers before a target exists.
+			$stored = self::with_adapter_escapes( [ $field ], static fn() =>
+				sanitize_meta( $key, wp_unslash( sanitize_text_field( $input ) ), 'post', $type )
+			);
+			if ( $stored !== $expected ) {
+				return new WP_Error( 'swq_meta_sanitization_drift', 'Metadata sanitization changed the validated text.' );
+			}
+		}
+		$fields[ $id ] = $field;
+		return true;
+	}
+
+	/**
+	 * Restore only the local marker for this field. Core cleans the title first.
+	 * Meta passes through both the adapter and sanitize_meta() (some registered
+	 * text sanitizers strip octets again). Use the existing subtype hook only
+	 * when present, so WordPress never skips a generic key sanitizer.
+	 */
+	private static function with_adapter_escapes( array $fields, callable $callback ) {
+		$hooks = [];
+		try {
+			foreach ( $fields as $field ) {
+				$hook = $field['hook'];
+				$priority = 'sanitize_text_field' === $hook ? PHP_INT_MIN : PHP_INT_MAX;
+				$restore = static function ( $clean, $raw = null ) use ( $field ) {
+					if ( ! is_string( $clean ) || ( 'sanitize_text_field' === $field['hook'] && $raw !== $field['input'] ) ) {
+						return $clean;
+					}
+					return str_replace( $field['marker'], '%', $clean );
+				};
+				add_filter( $hook, $restore, $priority, 2 );
+				$hooks[] = [ $hook, $restore, $priority ];
+			}
+			return $callback();
+		} finally {
+			foreach ( $hooks as [ $hook, $restore, $priority ] ) { remove_filter( $hook, $restore, $priority ); }
+		}
+	}
+
 	/** Retain SlyTranslate's native source-hash, Polylang adapter and persistence API. */
-	private static function apply_validated_package( array $prepared, array $translations, string $content ) {
+	private static function apply_validated_package( array $prepared, array $translations, string $content, array $adapter_fields ) {
 		$existing_id = absint( $prepared['existing_translation_id'] ?? 0 );
 		if ( $existing_id && ! current_user_can( 'edit_post', $existing_id ) ) {
 			return new WP_Error( 'forbidden_post', 'The current user cannot edit the target translation.' );
@@ -1668,7 +1749,13 @@ final class SWQ_AI_Translation_Pipeline {
 		add_filter( 'swq_blog_link_sanitizer_preserve_translation', $preserve, 10, 2 );
 		try {
 			self::trace_event( 'apply_started', [ 'translation_count' => count( $translations ) ] );
-			$result = SlyTranslate\ClientTranslationWorkflowService::apply_single( $apply_input );
+			foreach ( $translations as $index => $unit ) {
+				$field = $adapter_fields[ $unit['id'] ] ?? null;
+				if ( $field ) {
+					$apply_input['translations'][ $index ]['translated'] = $field['input'];
+				}
+			}
+			$result = self::with_adapter_escapes( $adapter_fields, static fn() => SlyTranslate\ClientTranslationWorkflowService::apply_single( $apply_input ) );
 			self::trace_event( 'apply_finished', [ 'result_type' => self::value_type( $result ), 'error_code' => is_wp_error( $result ) ? $result->get_error_code() : null ] );
 			if ( ! is_wp_error( $result ) ) {
 				if ( $existing_id && $existing_id !== (int) $result['translated_post_id'] ) {
@@ -1680,7 +1767,18 @@ final class SWQ_AI_Translation_Pipeline {
 					}
 				}
 			}
-			return self::continue_after_apply( $result, $apply_input, $content );
+			$result = self::continue_after_apply( $result, $apply_input, $content );
+			if ( is_wp_error( $result ) ) { return $result; }
+			// The final content save can run post filters again. Check the fresh
+			// raw fields before any successful receipt is returned to the queue.
+			foreach ( $adapter_fields as $id => $field ) {
+				$target = $result['translated_post_id'];
+				$stored = 'title' === $id ? get_post_field( 'post_title', $target, 'raw' ) : get_post_meta( $target, substr( $id, 5 ), true );
+				if ( $stored !== $field['expected'] ) {
+					return new WP_Error( 'swq_text_persistence_failed', 'The saved text differs from the validated sanitized field.', [ 'translated_post_id' => $target, 'unit_id' => $id ] );
+				}
+			}
+			return $result;
 		} finally {
 			remove_filter( 'swq_ml_expected_translation_id', $expected_target, 10 );
 			remove_filter( 'swq_ml_validated_translation_meta', $metadata, 10 );
