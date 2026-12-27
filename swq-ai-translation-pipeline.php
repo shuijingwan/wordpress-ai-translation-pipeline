@@ -3017,13 +3017,11 @@ final class SWQ_AI_Translation_Pipeline {
 			return $restored_regions;
 		}
 
-		$restored = str_replace( array_keys( $map ), array_values( $map ), $restored_regions );
-
-		if ( str_contains( $restored, self::TRANSLATION_TAIL_GUARD ) ) {
+		$restored = self::expand_article_map( $restored_regions, $map, $protected['examples'] ?? [] );
+		if ( null === $restored && str_contains( $restored_regions, self::TRANSLATION_TAIL_GUARD ) ) {
 			return new WP_Error( 'swq_full_article_tail_guard_cleanup_failed', 'The internal translation tail guard remained after cleanup.' );
 		}
-
-		if ( preg_match( self::PROTECTED_TOKEN_REGEX, $restored ) ) {
+		if ( null === $restored ) {
 			return new WP_Error( 'swq_full_article_restore_failed', 'One or more protected tokens remained after restoration.' );
 		}
 
@@ -3091,8 +3089,19 @@ REGEX;
 		$code_depth = 0;
 		$paragraph_code = false;
 		$escaped_code = false;
+		$previous_tag = '';
 		foreach ( $tags[0] as [ $tag, $offset ] ) {
-			self::scan_url_text( substr( $text, $cursor, $offset - $cursor ), $cursor, false, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
+			$visible = substr( $text, $cursor, $offset - $cursor );
+			// Only an entire HTML text node in a matching pair can
+			// delimit these examples. Keep every dot and entity byte.
+			if ( preg_match( '~^<(p|a)\b~i', $previous_tag, $container )
+				&& strtolower( $tag ) === '</' . strtolower( $container[1] ) . '>'
+				&& preg_match( '~^https?://[a-z0-9.-]+/(?:[a-z0-9_/-]*\.\.\.|[a-z0-9_/-]*\?[a-z0-9_=-]+&amp;)$~iD', $visible ) ) {
+				$result['urls'][] = [ 'offset' => $cursor, 'value' => $visible, 'protect' => true, 'reason' => '' ];
+			} else {
+				self::scan_url_text( $visible, $cursor, false, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
+			}
+			$previous_tag = $tag;
 			self::scan_url_segment( $tag, $offset, true, false, $result );
 			if ( preg_match( '~^<(script|style|pre|code|kbd|samp|textarea)\b~i', $tag ) ) {
 				++$code_depth;
@@ -3139,7 +3148,7 @@ REGEX;
 	private static function scan_url_segment( string $text, int $base, bool $structured, bool $code, array &$result ): void {
 		if ( '' === $text ) { return; }
 		$starts = <<<'REGEX'
-~(?:https?|ftp)://|(?:mailto|tel):|\{\{[\w.-]+\}\}|(?<![a-z0-9_./:-])www\.|(?<![a-z0-9_:/])//(?=[\p{L}\p{N}\[])|(?<![a-z0-9._%:/-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d+)?(?=/|[?#][a-z0-9._%\~-])|(?<![a-z0-9_:/])/(?!/)(?=[^\s<>"'\\]*\?[a-z0-9._%\~-]+=)|(?<![a-z0-9_:/])(?:[a-z0-9._%\~-]+/)*[a-z0-9._%\~-]*\?(?=[a-z0-9._%\~-]+=)~iu
+~(?:https?|wss?|ftp)://|(?:mailto|tel):|\{\{[\w.-]+\}\}|(?<![a-z0-9_./:-])www\.|(?<![a-z0-9_:/])//(?=[\p{L}\p{N}\[])|(?<![a-z0-9._%:/-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d+)?(?=/|[?#][a-z0-9._%\~-])|(?<![a-z0-9_:/])/(?!/)(?=[^\s<>"'\\]*\?[a-z0-9._%\~-]+=)|(?<![a-z0-9_:/])(?:[a-z0-9._%\~-]+/)*[a-z0-9._%\~-]*\?(?=[a-z0-9._%\~-]+=)~iu
 REGEX;
 		if ( false === preg_match_all( $starts, $text, $matches, PREG_OFFSET_CAPTURE ) ) {
 			$result['issues'][] = [ 'offset' => $base, 'value' => '', 'reason' => 'invalid_text' ];
@@ -3151,10 +3160,25 @@ REGEX;
 			$before = substr( $text, 0, $at );
 			$left = '' === $before ? '' : mb_substr( $before, -1 );
 			$rest = substr( $text, $at );
+			// The colon in an HTTP diagnostic can itself be a legal path
+			// character. Preserve the entire address AND the error suffix as
+			// one immutable literal, so no decision about trimming is needed.
+			if ( ! $structured && ! preg_match( '/[a-z0-9+._-]$/iD', $before )
+				&& preg_match( '~^https?://[a-z0-9.-]+(?::[0-9]+)?/(?:[a-z0-9._/-]|%[a-f0-9]{2})+: (?:dial (?:unix|tcp)(?= )|Could not resolve host: [a-z0-9.-]+|0 Unknown Error)(?=$|[\s"\x27，。；！？])~iu', $rest, $diagnostic ) ) {
+				$value = $diagnostic[0];
+				$result['urls'][] = [ 'offset' => $base + $at, 'value' => $value, 'protect' => true, 'reason' => '' ];
+				$covered = $at + strlen( $value );
+				continue;
+			}
 			$quote_pairs = [ '"' => '"', "'" => "'", '`' => '`', '“' => '”', '‘' => '’', '「' => '」', '『' => '』', '«' => '»' ];
 			$quote = $quote_pairs[$left] ?? '';
 			$enclosed_end = '' !== $quote ? strpos( $rest, $quote, strlen( $prefix ) ) : false;
 			$brackets = [ '(' => ')', '[' => ']', '（' => '）', '【' => '】' ];
+			// A User-Agent contact comment uses (+URL). Treat the plus
+			// as part of the opening delimiter only for a complete pair.
+			if ( str_ends_with( $before, '(+' ) && preg_match( '~^https?://[^\s()<>]+\)(?=$|\s|[，。；！？](?![a-z0-9/?\#&=%._+-]))~iu', $rest, $contact ) ) {
+				$enclosed_end = strlen( $contact[0] ) - 1;
+			}
 			if ( isset( $brackets[$left] ) ) {
 				$close = $brackets[$left];
 				preg_match_all( '~' . preg_quote( $left, '~' ) . '|' . preg_quote( $close, '~' ) . '~u', $rest, $delimiters, PREG_OFFSET_CAPTURE );
@@ -3190,12 +3214,12 @@ REGEX;
 			$reason = '';
 			// A protocol name, search operand or template is a literal. Its
 			// complete spelling must survive even when it has no usable host.
-			if ( ! $structured && ! $enclosed && preg_match( '~^(?:https?|ftp)://[.,;!?]$~iD', $raw ) ) {
+			if ( ! $structured && ! $enclosed && preg_match( '~^(?:https?|wss?|ftp)://[.,;!?]$~iD', $raw ) ) {
 				$raw = $prefix;
 				$covered = $at + strlen( $raw );
 				$right = substr( $text, $covered );
 			}
-			$scheme_only = preg_match( '~^(?:https?|ftp)://$~iD', $raw );
+			$scheme_only = preg_match( '~^(?:https?|wss?|ftp)://$~iD', $raw );
 			$search = preg_match( '~\b(?:href|src|action)\s*=\s*["\x27]?$~iD', $before );
 			$example = preg_match( '~(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|curl)|(?:请求|地址|网址|URL|URI|error|invalid)\s*[:：])\s*$~iuD', $before );
 			$template = str_starts_with( $raw, '{{' ) || preg_match( '~^(?:https?:)?//\{\{[\w.-]+\}\}~i', $raw );
@@ -3228,7 +3252,7 @@ REGEX;
 				if ( ! $structured && ! $enclosed && $single_label ) { $reason = 'protocol_relative_context'; }
 			}
 			if ( ! $structured && ! $enclosed ) {
-				if ( preg_match( '~^(?:https?|ftp)://~i', $raw ) && preg_match( '/[a-z0-9+._-]\z/i', $before ) ) { $reason = 'scheme_boundary'; }
+				if ( preg_match( '~^(?:https?|wss?|ftp)://~i', $raw ) && preg_match( '/[a-z0-9+._-]\z/i', $before ) ) { $reason = 'scheme_boundary'; }
 				$left_clear = '' === $left || preg_match( '/[\s:：，、。；！？（(【\[>]/u', $left );
 				$right_clear = '' === $right || preg_match( '/\A\s/u', $right ) || str_starts_with( $right, '<' );
 				// Without explicit delimiters, a Unicode suffix could be either a
@@ -3243,12 +3267,12 @@ REGEX;
 				if ( preg_match( '/\A[、。，；！？：）》】」』“”‘’«»](?=\S)/u', $right )
 					&& ! ( preg_match( '/\p{Han}\z/u', $before ) && preg_match( '/\A[，。；！？]\p{Han}/u', $right ) && ! preg_match( '/[^\x00-\x7f]/', $raw ) )
 					&& ( '' === $left || preg_match( '/\s/u', $left ) || preg_match( '/[^\x00-\x7f]/u', $raw ) || preg_match( '/\A.[a-z0-9\/?#&=%._~-]/iu', $right ) ) ) { $reason = 'unicode_punctuation_boundary'; }
-				if ( preg_match( '~(?:https?|ftp)://~iu', substr( $raw, strlen( $prefix ) ) ) && preg_match( '/[^\x00-\x7f]/u', $raw ) ) { $reason = 'multiple_uri_boundary'; }
+				if ( preg_match( '~(?:https?|wss?|ftp)://~iu', substr( $raw, strlen( $prefix ) ) ) && preg_match( '/[^\x00-\x7f]/u', $raw ) ) { $reason = 'multiple_uri_boundary'; }
 				$balanced_parentheses = str_ends_with( $raw, ')' ) && substr_count( $raw, '(' ) === substr_count( $raw, ')' );
-				$ipv6_authority = preg_match( '~^(?:(?:https?|ftp):)?//\[[a-f0-9:.]+\]$~i', $raw );
+				$ipv6_authority = preg_match( '~^(?:(?:https?|wss?|ftp):)?//\[[a-f0-9:.]+\]$~i', $raw );
 				if ( preg_match( '/[.,;!?:)\]]$/', $raw ) && ! $balanced_parentheses && ! $ipv6_authority ) { $reason = 'punctuation_boundary'; }
 			}
-			if ( preg_match( '~^(?:https?|ftp)://~i', $decoded ) || $relative || str_starts_with( strtolower( $decoded ), 'www.' ) ) {
+			if ( preg_match( '~^(?:https?|wss?|ftp)://~i', $decoded ) || $relative || str_starts_with( strtolower( $decoded ), 'www.' ) ) {
 				$uri = $relative ? 'https:' . $decoded : ( str_starts_with( strtolower( $decoded ), 'www.' ) ? 'https://' . $decoded : $decoded );
 				$parts = parse_url( $uri );
 				if ( ! $structured && ( false === $parts || empty( $parts['host'] ) || preg_match( '~[\s<>"\'\\\\()]~u', $parts['host'] ?? '' ) ) ) { $reason = 'invalid_authority'; }
@@ -3356,7 +3380,7 @@ REGEX;
 			if ( ' ' === $prefix && preg_match( '/\p{Han}\z/u', $left ) && preg_match( '/\A[）》】」』”’»](?=\S)/u', $right ) ) {
 				$prefix = '';
 			}
-			if ( preg_match( '~^(?:https?|ftp)://$~iD', $map[$token] ) && preg_match( '/\A[.,;!?、。，；！？：]/u', $right ) ) { $suffix = ''; }
+			if ( preg_match( '~^(?:https?|wss?|ftp)://$~iD', $map[$token] ) && preg_match( '/\A[.,;!?、。，；！？：]/u', $right ) ) { $suffix = ''; }
 			$payload = substr_replace( $payload, $prefix . $map[$token] . $suffix, $offset, strlen( $token ) );
 		}
 		return $payload;
@@ -3497,8 +3521,8 @@ REGEX;
 		if ( is_wp_error( $restored ) ) { return false; }
 		$restored = self::restore_translatable_regions( $restored, $protected['plain_regions'], $protected['alt_regions'] );
 		if ( is_wp_error( $restored ) ) { return false; }
-		$restored = strtr( $restored, $protected['map'] );
-		return ! str_contains( $restored, self::TRANSLATION_TAIL_GUARD ) && ! preg_match( self::PROTECTED_TOKEN_REGEX, $restored )
+		$restored = self::expand_article_map( $restored, $protected['map'], $protected['examples'] ?? [] );
+		return null !== $restored
 			&& self::paragraph_run_block_signature( $candidate ) === self::paragraph_run_block_signature( $restored );
 	}
 
@@ -3534,10 +3558,43 @@ REGEX;
 		return true;
 	}
 
+	/** Literal examples are allowed only inside immutable code. Never expose a
+	 * source marker to the model or reinterpret it in a second expansion. */
+	private static function code_examples( string $text ): ?array {
+		if ( ! preg_match( self::PROTECTED_TOKEN_REGEX, $text ) && ! str_contains( $text, self::TRANSLATION_TAIL_GUARD ) ) {
+			return [];
+		}
+		$examples = [];
+		$remaining = self::replace_code_block_pro( $text, static function ( string $block ) use ( &$examples ): string {
+			if ( preg_match( self::PROTECTED_TOKEN_REGEX, $block ) || str_contains( $block, self::TRANSLATION_TAIL_GUARD ) ) {
+				$plain = self::extract_plaintext_code_block_pro_text( $block );
+				if ( null !== $plain && self::contains_cjk_text( $plain ) ) { return $block; }
+				$examples[] = $block;
+			}
+			return "\n";
+		} );
+		if ( null === $remaining ) { return null; }
+		$remaining = preg_replace_callback( '~<code>(SWQ[A-Z]+[0-9]{6}END|SWQTRANSLATIONTAILGUARDEND)</code>~', static function ( array $match ) use ( &$examples ): string {
+			if ( self::TRANSLATION_TAIL_GUARD !== $match[1] && ! preg_match( self::PROTECTED_TOKEN_REGEX, $match[1] ) ) { return $match[0]; }
+			$examples[] = $match[0];
+			return "\n";
+		}, $remaining );
+		if ( null === $remaining || preg_match( self::PROTECTED_TOKEN_REGEX, $remaining ) || str_contains( $remaining, self::TRANSLATION_TAIL_GUARD ) ) {
+			return null;
+		}
+		return $examples ?: null;
+	}
+
+	private static function expand_article_map( string $text, array $map, array $examples ): ?string {
+		// strtr performs a single, non-recursive expansion. The original
+		// literals must still be confined to the same byte-identical examples.
+		$full = $examples ? strtr( $text, $map ) : str_replace( array_keys( $map ), array_values( $map ), $text );
+		return self::code_examples( $full ) === $examples ? $full : null;
+	}
+
 	private static function protect_content( string $content, bool $reveal_plaintext = false, string $target_language = 'en', bool $defer_diagnosis = false ) {
-		if ( preg_match( self::PROTECTED_TOKEN_REGEX, $content )
-			|| str_contains( $content, self::TRANSLATION_TAIL_GUARD )
-		) {
+		$examples = self::code_examples( $content );
+		if ( null === $examples ) {
 			return new WP_Error(
 				'swq_full_article_token_collision',
 				'The source content already contains a reserved protected token.'
@@ -3622,7 +3679,7 @@ REGEX;
 			// A machine-only Plaintext block is already contractually immutable.
 			// If its code/template URI has no reliable boundary, retain the entire
 			// original block as a fixed token instead of exposing ambiguous bytes.
-			if ( ( $preserve_source || ( 'code_block_pro' === $type && ! $has_prose ) ) && self::url_inventory( $source_text )['issues'] ) {
+			if ( ( $preserve_source || ! $has_prose ) && self::url_inventory( $source_text )['issues'] ) {
 				return $replace_block( [ $original ] );
 			}
 			$plain_index++;
@@ -3644,18 +3701,27 @@ REGEX;
 		$make_alt_region = static function (
 			string $original,
 			string $source_text
-		) use ( &$alt_regions, &$alt_index ): string {
+		) use ( &$alt_regions, &$alt_index, $replace_html ): string {
+			// Decoded alt text is data. A literal Gutenberg delimiter here
+			// must never become an actual block comment after attribute escaping.
+			$comments = [];
+			$visible = preg_replace_callback( '~<!--\s+/?wp:[^<>]*-->~u', static function ( array $match ) use ( &$comments, $replace_html ): string {
+				$token = $replace_html( self::escape_html_attribute( $match[0] ) );
+				$comments[] = $token;
+				return $token;
+			}, $source_text );
 			$alt_index++;
 			$start_token = sprintf( 'SWQALTSTART%06dEND', $alt_index );
 			$stop_token  = sprintf( 'SWQALTSTOP%06dEND', $alt_index );
 			$alt_regions[] = [
 				'start_token' => $start_token,
 				'stop_token'  => $stop_token,
+				'comments'    => $comments,
 				'original'    => $original,
 				'source_text' => $source_text,
 			];
 
-			return $start_token . "\n" . trim( $source_text ) . "\n" . $stop_token;
+			return $start_token . "\n" . trim( $visible ) . "\n" . $stop_token;
 		};
 
 		$payload = $content;
@@ -3668,24 +3734,20 @@ REGEX;
 		 * URLs, domains or identifiers is restored from the exact source text.
 		 * Other code languages remain protected byte-for-byte as complete blocks.
 		 */
-		$next = preg_replace_callback(
-			'~<!--\s+wp:kevinbatdorf/code-block-pro\b.*?-->.*?<!--\s+/wp:kevinbatdorf/code-block-pro\s+-->~isu',
-			static function ( array $matches ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
-				$block = (string) $matches[0];
-				$text  = self::extract_plaintext_code_block_pro_text( $block );
-
-				if ( null !== $text ) {
-					return $make_plain_region(
-						$block,
-						$text,
-						'code_block_pro',
-						! $reveal_plaintext && ! self::contains_cjk_text( $text )
-					);
+		$next = self::replace_code_block_pro(
+			$payload,
+			static function ( string $block ) use ( $replace_block, $make_plain_region, $reveal_plaintext ): string {
+				$text = self::extract_plaintext_code_block_pro_text( $block );
+				if ( null === $text || preg_match( self::PROTECTED_TOKEN_REGEX, $block ) || str_contains( $block, self::TRANSLATION_TAIL_GUARD ) ) {
+					return $replace_block( [ $block ] );
 				}
-
-				return $replace_block( $matches );
-			},
-			$payload
+				return $make_plain_region(
+					$block,
+					$text,
+					'code_block_pro',
+					! $reveal_plaintext && ! self::contains_cjk_text( $text )
+				);
+			}
 		);
 		if ( ! is_string( $next ) ) {
 			return new WP_Error(
@@ -3826,6 +3888,14 @@ REGEX;
 			$payload = $next;
 		}
 
+		if ( $examples ) {
+			$counts = array_count_values( $map );
+			foreach ( array_count_values( $examples ) as $example => $count ) {
+				if ( $count !== ( $counts[$example] ?? 0 ) ) {
+					return new WP_Error( 'swq_full_article_token_collision', 'A literal marker is outside immutable code.' );
+				}
+			}
+		}
 		$payload = self::replace_safe_paragraph_runs( $payload, $paragraph_runs );
 
 		/*
@@ -3859,6 +3929,7 @@ REGEX;
 		}
 
 		return [
+			'examples'       => $examples,
 			'payload'        => $payload,
 			'map'            => $map,
 			'plain_regions'  => $plain_regions,
@@ -4209,6 +4280,12 @@ REGEX;
 	/** Require evidence of a transcript or a test vector, not just Han text,
 	 * a short label or a URL. Keep author prose editable in mixed blocks. */
 	private static function plaintext_machine_line( string $line ): bool {
+		// Mixed transcripts may contain complete URI examples, User-Agent
+		// comments or per-host counters. Keep the entire record, including
+		// its punctuation. Never infer a shorter URL from a prose suffix.
+		if ( preg_match( '~^\h*(?:(?:location:\h+)?https?://[a-z0-9.:-]+/[a-z0-9._%/-]*\.\.\.|https?://[\p{L}0-9.:-]+/[a-z0-9._%/-]*&lt;[a-z][a-z0-9_-]*>|\(\+https?://[a-z0-9.-]+/[a-z0-9._%/-]+\)|(?:[a-z0-9-]+\.)+[a-z]{2,63}(?:/[a-z0-9._/-]+)?[:：]\h*\d+)\h*$~iuD', $line ) ) {
+			return true;
+		}
 		return 1 === preg_match(
 			'~^\s*(?:[A-Z]:\\\\[^>\r\n]*>|PS\s+[A-Z]:\\\\[^>\r\n]*>|(?:\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d|\[(?:ERROR|WARN|INFO|DEBUG)\])\s*[^\r\n]*|(?:\S+\.js|\(index\)):\d+\s|[A-Z]+(?:Error|Exception):|(?:[A-Za-z]+[- ])+[A-Za-z]+:\s*https?://|\$\w+\s*[=:：]|\d{2,}\([^)\r\n]+\)(?:\s|$)|(?:curl|go\s+(?:install|get|build|run)|composer\s+\S+)\s|(?:[a-z_][\w.-]*=)[^\s]+$)~iu',
 			$line
@@ -4221,6 +4298,34 @@ REGEX;
 		return 1 === preg_match( '~^\s*(?:PS\s+)?[A-Z]:\\\\[^>\r\n]*>.+\R~imu', $text )
 			|| ( preg_match( '~^\s*(?:\S+\.js|\(index\)):\d+\s~mu', $text ) && preg_match( '~(?:Failed to load resource|(?:Error|Warning):|https?://)~i', $text ) )
 			|| ( preg_match( '~(.{2,16})\1{4,}~u', $text ) && preg_match( '~^\s*(?:\d{2,}\(|\$\w+\s*[=:：])~mu', $text ) );
+	}
+
+	/** Match only delimiters. Highlighted markup and JSON can exceed PCRE's
+	 * backtrack limit even for a single well-formed, immutable code block. */
+	private static function replace_code_block_pro( string $content, callable $replace ): ?string {
+		$pattern = '~<!--\s+(/?)wp:kevinbatdorf/code-block-pro(?=\s)~i';
+		$output = '';
+		$cursor = 0;
+		$start = null;
+		while ( true ) {
+			$found = preg_match( $pattern, $content, $match, PREG_OFFSET_CAPTURE, $cursor );
+			if ( false === $found ) { return null; }
+			if ( ! $found ) { break; }
+			[ $marker, $at ] = $match[0];
+			$end = strpos( $content, '-->', $at + strlen( $marker ) );
+			if ( false === $end ) { return null; }
+			if ( '/' === $match[1][0] ) {
+				if ( null === $start || '' !== trim( substr( $content, $at + strlen( $marker ), $end - $at - strlen( $marker ) ) ) ) { return null; }
+				$output .= $replace( substr( $content, $start, $end + 3 - $start ) );
+				$start = null;
+			} else {
+				if ( null !== $start ) { return null; }
+				$output .= substr( $content, $cursor, $at - $cursor );
+				$start = $at;
+			}
+			$cursor = $end + 3;
+		}
+		return null === $start ? $output . substr( $content, $cursor ) : null;
 	}
 
 	private static function extract_plaintext_code_block_pro_text( string $block ): ?string {
@@ -4273,6 +4378,9 @@ REGEX;
 		}
 
 		$inner = (string) $matches[1];
+		if ( preg_match( '~^\s*<code\b[^>]*>([^<]*)</code>\s*$~iD', $inner, $code ) ) {
+			$inner = $code[1];
+		}
 		$inner = (string) preg_replace( '~<br\s*/?>~iu', "\n", $inner );
 		$inner = strip_tags( $inner );
 
@@ -4402,7 +4510,15 @@ REGEX;
 		$translated_text = strtr( $translated_text, $region['fixed_lines'] ?? [] );
 		switch ( $type ) {
 			case 'code_block_pro':
-				$replacement = self::rebuild_plaintext_code_block_pro( $original, $translated_text );
+				// Preserve the original entity spellings in unchanged examples.
+				// Re-escaping can change URL attributes and fixed-line counts.
+				$replacement = $translated_text === $source_text && (
+					self::escape_html_text( $source_text ) !== $source_text
+					|| str_contains( $source_text, '](' )
+					|| self::url_inventory( $source_text )['urls']
+				)
+					? $original
+					: self::rebuild_plaintext_code_block_pro( $original, $translated_text );
 				break;
 			case 'preformatted':
 			case 'raw_pre':
@@ -4438,6 +4554,10 @@ REGEX;
 		}
 
 		$translated_alt = trim( (string) $match['text'] );
+		preg_match_all( '/SWQHTML\d{6}END/', $translated_alt, $comments );
+		if ( $comments[0] !== ( $region['comments'] ?? [] ) ) {
+			return new WP_Error( 'swq_full_article_alt_boundary_drift', 'An image alt example crossed a protected boundary.' );
+		}
 		$translated_alt = (string) preg_replace( '/\s+/u', ' ', $translated_alt );
 		if ( '' === $translated_alt ) {
 			return new WP_Error(
@@ -4642,8 +4762,9 @@ REGEX;
 
 	private static function rebuild_pre_element( string $html, string $translated_text ) {
 		$escaped = self::escape_html_text( $translated_text );
+		$wrapped = '~(<pre\b[^>]*>\s*<code\b[^>]*>)[^<]*(</code>\s*</pre\s*>)~iu';
 		$next = preg_replace_callback(
-			'~(<pre\b[^>]*>).*?(</pre\s*>)~isu',
+			preg_match( $wrapped, $html ) ? $wrapped : '~(<pre\b[^>]*>).*?(</pre\s*>)~isu',
 			static fn ( array $matches ): string => (string) $matches[1] . $escaped . (string) $matches[2],
 			$html,
 			1

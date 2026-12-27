@@ -13,12 +13,14 @@ function __($text, $domain = '') { return $text; }
 function wp_json_encode($value, $flags = 0) { return json_encode($value, $flags); }
 function is_wp_error($value): bool { return $value instanceof WP_Error; }
 function shortcode_exists($name): bool { return in_array($name, ['gallery','video'], true); }
-function parse_blocks($text): array { return (new WP_Block_Parser())->parse($text); }
+function apply_filters( $tag, $value, ...$args ) { return $value; }
 require $wp . 'wp-includes/class-wp-error.php';
 require $wp . 'wp-includes/html-api/class-wp-html-span.php';
 require $wp . 'wp-includes/class-wp-block-processor.php';
 foreach (['block', 'frame', ''] as $suffix) { require $wp . 'wp-includes/class-wp-block-parser' . ($suffix ? '-' . $suffix : '') . '.php'; }
 require $wp . 'wp-includes/formatting.php';
+require $wp . 'wp-includes/http.php';
+require $wp . 'wp-includes/blocks.php';
 require $root . '/tmp/p8-fixture/wp-content/plugins/slytranslate/inc/TranslationRuntime.php';
 require $root . '/tmp/p8-fixture/wp-content/plugins/slytranslate/inc/TranslationValidator.php';
 require $root . '/swq-ai-translation-pipeline.php';

@@ -134,3 +134,93 @@ $check( true === $invoke( 'validate_plaintext_regions', $output, $p['plain_regio
 $restored = $invoke( 'restore_translatable_regions', $output, $p['plain_regions'], [] );
 $check( "例\n" . $fence . "\n終了" === $invoke( 'extract_plaintext_code_block_pro_text', $restored ), 'fence preserved and prose translated' );
 $check( is_wp_error( $invoke( 'validate_plaintext_regions', str_replace( '例', 'SWQBLOCK000999END', $output ), $p['plain_regions'] ) ), 'foreign block still rejected' );
+
+// Real block parser and serializer. Verify complete reconstruction, including
+// the final expansion, rather than treating successful tokenization as proof.
+$round_trip = static function ( string $source, string $language = 'ja' ) use ( $invoke, $check ): array {
+	$p = $invoke( 'protect_content', $source, false, $language );
+	$check( ! is_wp_error( $p ), 'protect article fixture ' . $language );
+	$check( $invoke( 'history_url_candidate_valid', $source, $p, $p['payload'], $language ), 'strict article replay ' . $language );
+	$text = $invoke( 'restore_checked_urls', $p['payload'], $p['map'] );
+	$text = $invoke( 'restore_paragraph_runs', $text, $p['paragraph_runs'] );
+	$text = $invoke( 'restore_translatable_regions', $text, $p['plain_regions'], $p['alt_regions'] );
+	$full = $invoke( 'expand_article_map', $text, $p['map'], $p['examples'] );
+	$check( $source === $full && serialize_blocks( parse_blocks( $source ) ) === serialize_blocks( parse_blocks( $full ) ), 'exact bytes and Gutenberg round trip' );
+	return $p;
+};
+$check( function_exists( 'serialize_block_attributes' ) && function_exists( 'serialize_blocks' ), 'native Gutenberg serialization loaded' );
+foreach ( [
+	'http://localhost/v1/resource: dial unix',
+	'https://host.test/v1/%2Fn: Could not resolve host: host.test',
+	'https://host.test/graphql: 0 Unknown Error',
+	'https://host.test/?id=123&amp;',
+	'https://host.test/docs/...',
+] as $literal ) {
+	$source = '<!-- wp:paragraph -->' . "\n" . '<p>' . $literal . ( str_ends_with( $literal, 'dial unix' ) ? ' /run/socket' : '' ) . '</p>' . "\n" . '<!-- /wp:paragraph -->';
+	$p = $round_trip( $source );
+	$check( in_array( $literal, $p['map'], true ), 'protect the entire literal ' . $literal );
+	$check( is_wp_error( $invoke( 'validate_exact_urls', $source, str_replace( 'http', 'ftp', $source ) ) ), 'changed literal refused' );
+}
+foreach ( [
+	'http://localhost/v1/resource: more prose',
+	'https://example.test/%zz: dial unix /tmp/test',
+	'see https://host.test/docs/...',
+	'https://host.test/docs/...',
+	'<p>https://host.test/docs/...</a>',
+	'网址https://example.test代表什么？说明',
+	'https://example.test/x?key=y: 0 Unknown Error',
+] as $bad ) {
+	$check( ! empty( $invoke( 'url_inventory', $bad )['issues'] ), 'ambiguous sample remains blocked ' . $bad );
+}
+$agent = 'Agent/1.0 (+https://example.test/project?x=1&y=2)，然后继续';
+$map = [];
+$payload = ( new ReflectionMethod( SWQ_AI_Translation_Pipeline::class, 'protect_urls' ) )->invokeArgs( null, [ $agent, &$map ] );
+$check( [ 'https://example.test/project?x=1&y=2' ] === array_values( $map ) && $invoke( 'restore_checked_urls', $payload, $map ) === $agent, 'paired contact boundaries' );
+$check( is_wp_error( $invoke( 'validate_exact_urls', $agent, str_replace( '&y=2', '', $agent ) ) ), 'contact parameters mandatory' );
+$check( is_wp_error( $invoke( 'validate_exact_urls', $agent, $agent . '/more https://extra.test/x' ) ), 'unexpected URI refused' );
+
+$alt = '<!-- wp:image --><figure><img src="https://example.test/img" alt="See &lt;!-- wp:code --&gt; here"></figure><!-- /wp:image -->';
+$p = $round_trip( $alt, 'de' );
+$marker = $p['alt_regions'][0]['comments'][0];
+$check( is_wp_error( $invoke( 'restore_translatable_regions', str_replace( $marker, '', $p['payload'] ), [], $p['alt_regions'] ) ), 'missing alt literal refused' );
+$check( is_wp_error( $invoke( 'restore_translatable_regions', str_replace( $marker, $marker . $marker, $p['payload'] ), [], $p['alt_regions'] ) ), 'repeated alt literal refused' );
+$open = '<!-- wp:kevinbatdorf/code-block-pro {"language":"json"} -->';
+$close = '<!-- /wp:kevinbatdorf/code-block-pro -->';
+$big = $open . '<pre>' . str_repeat( '0123456789', 120000 ) . '</pre>' . $close;
+$p = $round_trip( $big . "\n\n" . $open . '<pre>[]</pre>' . $close );
+$check( $p['map']['SWQBLOCK000001END'] === $big && count( $p['map'] ) === 2, 'large adjacent code blocks independent' );
+foreach ( [ $open, $close, $open . $big . $close ] as $bad ) {
+	$check( is_wp_error( $invoke( 'protect_content', $bad ) ), 'unpaired or nested code refused' );
+}
+$example = '<!-- wp:paragraph -->' . "\n" . '<p>Example <code>SWQSTRUCT000001END</code></p>' . "\n" . '<!-- /wp:paragraph -->';
+$literal_block = $block( "SWQBLOCK000001END\nSWQTRANSLATIONTAILGUARDEND\n" );
+$p = $round_trip( $example . "\n\n" . $literal_block );
+$check( ! str_contains( $p['payload'], 'SWQTRANSLATIONTAILGUARDEND' ), 'literal guard never reaches transport' );
+$check( null === $invoke( 'expand_article_map', 'SWQBLOCK000001END', $p['map'], $p['examples'] ), 'lost literal example refused' );
+$check( null === $invoke( 'expand_article_map', 'SWQBLOCK000001END SWQBLOCK000001END', $p['map'], $p['examples'] ), 'duplicated literal example refused' );
+foreach ( [ 'SWQTRANSLATIONTAILGUARDEND', 'SWQSTRUCT000001END', $block( "说明\nSWQBLOCK000001END" ), $example . 'SWQSTRUCT000001END' ] as $bad ) {
+	$check( 'swq_full_article_token_collision' === $invoke( 'protect_content', $bad )->get_error_code(), 'editable token collision still refused' );
+}
+foreach ( [ 'https://example.test/docs/...', 'location: https://example.test/...', 'https://example.test/&lt;slug>', 'www.example.test: 3140', '(+https://example.test/proj)' ] as $line ) {
+	$p = $invoke( 'protect_content', $block( "说明\n" . $line . "\n结束" ) );
+	$region = $p['plain_regions'][0];
+	$check( [ $line ] === array_values( $region['fixed_lines'] ) && str_contains( $p['payload'], '说明' ), 'mixed example preserves machine line and exposes prose' );
+	$check( is_wp_error( $invoke( 'validate_plaintext_regions', str_replace( array_key_first( $region['fixed_lines'] ), '', $p['payload'] ), [ $region ] ) ), 'missing machine line refused' );
+}
+$pre = '<!-- wp:preformatted --><pre class="wp-block-preformatted"> <code>线上地址' . "\n" . 'https://host.test/path</code></pre><!-- /wp:preformatted -->';
+$p = $invoke( 'protect_content', $pre, false, 'ja' );
+$plain = $invoke( 'restore_checked_urls', $p['payload'], $p['map'] );
+$translated = $invoke( 'restore_translatable_regions', str_replace( '线上地址', '公開先', $plain ), $p['plain_regions'], [] );
+$check( $translated === str_replace( '线上地址', '公開先', $pre ), 'preformatted code wrapper and external whitespace unchanged' );
+$machine = str_replace( '线上地址' . "\n" . 'https://host.test/path', 'https://host.test/...', $pre );
+$check( $invoke( 'validate_client_content', $machine, $machine, 'ja' ) === true, 'immutable preformatted template verified' );
+$check( is_wp_error( $invoke( 'validate_client_content', $machine, str_replace( 'host.test', 'other.test', $machine ), 'ja' ) ), 'immutable preformatted template drift refused' );
+foreach ( [ 'ws://host.test:8443/path?x=1&y=2', 'wss://node.example.test/graphql?bucket_id=gid://store/Shop/123' ] as $url ) {
+	$line = "WebSocket connection to '" . $url . "' failed";
+	$map = [];
+	$value = ( new ReflectionMethod( SWQ_AI_Translation_Pipeline::class, 'protect_urls' ) )->invokeArgs( null, [ $line, &$map ] );
+	$check( [ $url ] === array_values( $map ) && $invoke( 'restore_checked_urls', $value, $map ) === $line, 'entire WebSocket endpoint protected' );
+	foreach ( [ str_replace( 'ws', 'http', $line ), str_replace( 'host.', 'else.', str_replace( 'node.', 'other.', $line ) ), explode( '?', $line )[0] . "' failed" ] as $bad ) {
+		$check( is_wp_error( $invoke( 'validate_exact_urls', $line, $bad ) ), 'WebSocket protocol, host and query mandatory' );
+	}
+}
