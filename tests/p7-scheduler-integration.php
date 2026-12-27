@@ -26,9 +26,6 @@ function p7_scheduler_publish( int $id, array $tags ): void {
 	good( $response->is_error() ? $response->as_error() : $response->get_data(), 'actual Gutenberg REST publication' );
 	check( 'publish' === get_post_status( $id ), 'source published via real REST controller' );
 }
-function p7_scheduler_receipts( int $id ): array {
-	return array_filter( (array) get_option( 'swq_ml_auto_publications', [] ), static fn( $r ) => $r['source_id'] === $id );
-}
 function p7_scheduler_tag_task( int $post, int $tag ): string {
 	return 'swq_ml_auto_task_tag_' . $post . '_' . $tag;
 }
@@ -42,11 +39,10 @@ function p7_scheduler_assigned( int $post, int $tag, string $language ): bool {
 
 // P7's original newly created category hierarchy, series and grouping were already
 // resolved by the original article's native publication before their own task ran.
-$term_receipts = (array) get_option( 'swq_ml_auto_publications', [] );
 foreach ( [ $root, $child, $series_group_new, $series_new ] as $id ) {
 	$task = get_option( 'swq_ml_auto_task_term_' . $id );
 	foreach ( [ 'en', 'ja' ] as $language ) {
-		check( 'completed' === $task['targets'][$language]['status'] && $task['targets'][$language]['target_id'] === pll_get_term( $id, $language ) && ! isset( $term_receipts['swq_ml_auto_task_term_' . $id . ':' . $language] ), 'article-satisfied category/series membership independently verified without CDN work' );
+		check( 'completed' === $task['targets'][$language]['status'] && $task['targets'][$language]['target_id'] === pll_get_term( $id, $language ), 'article-satisfied category/series membership independently verified without CDN work' );
 	}
 }
 
@@ -104,7 +100,13 @@ foreach ( $tag_ids as $id ) {
 		check( 'completed' === $task['targets'][$language]['status'] && $task['targets'][$language]['target_id'] === pll_get_term( $id, $language ) && p7_scheduler_assigned( $new2, $id, $language ), 'verified redundant tag target ' . $id . ' ' . $language );
 	}
 }
-check( count( p7_scheduler_receipts( $new2 ) ) === 2, 'only article publications produce CDN work, 24 redundant tag targets produce zero' );
+foreach ( [ 'en', 'ja' ] as $language ) {
+	$receipt = $tasks['swq_ml_auto_task_post_' . $new2]['targets'][$language]['receipt'];
+	check( $receipt['source_id'] === $new2 && $receipt['target_id'] === pll_get_post( $new2, $language )
+		&& hash( 'sha256', get_post_field( 'post_content', $receipt['target_id'], 'raw' ) ) === $receipt['body_sha256']
+		&& ! empty( $receipt['verified_at'] ), 'retain verified publication receipt ' . $language );
+}
+$check_no_cdn( 'two article publications and 24 redundant tag targets' );
 foreach ( $tag_ids as $i => $id ) {
 	$name = get_term( $id )->name;
 	$calls = array_filter( array_slice( $requests, $pre_wire ), static fn( $r ) => $r['source'] === $name );
@@ -130,7 +132,6 @@ try {
 	wp_remove_object_terms( $new2, [ $removed ], 'post_tag' );
 } finally { remove_filter( 'pll_copy_taxonomies', [ SWQ_Multilingual_Relations::class, 'exclude_tag_sync' ], PHP_INT_MAX ); }
 check( p7_scheduler_assigned( $new2, $ready, 'en' ) && ! p7_scheduler_assigned( $new2, $ready, 'ja' ), 'mixed queue includes verified no-op and real missing association' );
-$before_receipts = p7_scheduler_receipts( $new2 );
 // Real cross-connection advisory lock: the competing coordinator cannot mutate state.
 $lock_connection = mysqli_connect( '127.0.0.1', DB_USER, DB_PASSWORD, DB_NAME, (int) substr( strrchr( DB_HOST, ':' ), 1 ) );
 $lock_name = 'swq_ml_' . substr( hash( 'sha256', $wpdb->dbname . ':' . $wpdb->prefix ), 0, 48 );
@@ -146,9 +147,10 @@ p7_drain();
 check( p7_scheduler_assigned( $new2, $missing, 'en' ) && p7_scheduler_assigned( $new2, $missing, 'ja' ), 'mixed queue actual independent missing terms and relations resolved' );
 $mixed = SWQ_Multilingual_Relations::auto_status( $new2 )['tasks'];
 foreach ( [ 'en', 'ja' ] as $language ) { check( 'failed' === $mixed[p7_scheduler_tag_task( $new2, $removed )]['targets'][$language]['status'], 'removed source tag not falsely completed ' . $language ); }
-check( count( $requests ) - $before_mixed === 2 && count( p7_scheduler_receipts( $new2 ) ) - count( $before_receipts ) === 3, 'mixed queue generates only missing terms and real CDN changes' );
+check( count( $requests ) - $before_mixed === 2, 'mixed queue generates only missing terms' );
+$check_no_cdn( 'independent tag association and term creation' );
 
-// Recovery at the boundary between a committed real association and its durable CDN receipt.
+// A legacy task was interrupted immediately after committing the association.
 $interrupted = p7_scheduler_linked_tag( "$prefix Scheduler interrupted 技术标签" );
 add_filter( 'pll_copy_taxonomies', [ SWQ_Multilingual_Relations::class, 'exclude_tag_sync' ], PHP_INT_MAX );
 try {
@@ -160,13 +162,16 @@ $task = get_option( $key );
 $task['targets']['ja'] = [ 'status' => 'failed', 'work_started' => true, 'error' => 'fixture_interruption' ];
 update_option( $key, $task, false );
 good( SWQ_Multilingual_Relations::auto_resume( $key, 'ja' ), 'explicit recovery retains an interrupted independent mutation' );
-check( ! empty( get_option( $key )['targets']['ja']['work_started'] ), 'durable mutation marker retained across explicit recovery' );
-$before_interrupt = count( $requests ); $before_receipts = p7_scheduler_receipts( $new2 );
+check( 'pending' === get_option( $key )['targets']['ja']['status'], 'legacy task returns to verification' );
+$before_interrupt = count( $requests );
 p7_drain();
-check( count( $requests ) === $before_interrupt && count( p7_scheduler_receipts( $new2 ) ) === count( $before_receipts ) + 1 && isset( p7_scheduler_receipts( $new2 )[$key . ':ja'] ), 'resume committed work with exactly one necessary CDN receipt and zero model calls' );
-$terminal = SWQ_Multilingual_Relations::auto_status( $new2 ); $saved = p7_scheduler_receipts( $new2 );
+$settled = get_option( $key )['targets']['ja'];
+check( count( $requests ) === $before_interrupt && 'completed' === $settled['status']
+	&& $settled['target_id'] === pll_get_term( $interrupted, 'ja' ), 'verify committed legacy work with zero model calls' );
+$check_no_cdn( 'legacy mutation recovery' );
+$terminal = SWQ_Multilingual_Relations::auto_status( $new2 );
 SWQ_Multilingual_Relations::history_tick( 'ja' );
-check( $terminal === SWQ_Multilingual_Relations::auto_status( $new2 ) && $saved === p7_scheduler_receipts( $new2 ) && $before_interrupt === count( $requests ), 'repeated tick is idempotent' );
+check( $terminal === SWQ_Multilingual_Relations::auto_status( $new2 ) && $before_interrupt === count( $requests ), 'repeated tick is idempotent' );
 
 // Existing shared merge logic still runs for a real collision and preserves the other member.
 $collision_existing = term( "$prefix Scheduler collision other", 'post_tag' );
@@ -215,6 +220,6 @@ p7_drain();
 foreach ( [ 'en', 'ja', 'de' ] as $language ) {
 	check( 'publish' === get_post_status( pll_get_post( $fourth2, $language ) ) && p7_scheduler_assigned( $fourth2, $fourth_tag, $language ), 'same real publication and verified tag ' . $language );
 }
-check( count( p7_scheduler_receipts( $fourth2 ) ) === 3, 'fourth language verified no redundant cache work' );
+$check_no_cdn( 'repeated tick, language four and its terms' );
 check( ! array_filter( array_slice( $requests, $pre_wire ), static fn( $r ) => $r['model'] !== 'gpt-6.2-sol' || $r['effort'] !== 'xhigh' || $r['max'] !== 128000 || $r['stream'] !== false ), 'scheduler real wire policy unchanged' );
 echo "PASS P7 scheduler: 12 tags, 24 pre-existing target records, same handoff, genuine mixed work, lock, recovery, merge and fourth language; model and publication HTTP simulated\n";

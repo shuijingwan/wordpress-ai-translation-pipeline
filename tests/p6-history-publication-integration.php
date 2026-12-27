@@ -1,6 +1,8 @@
 <?php
 /** Real isolated WordPress, queue, persistence, publication and receipt replay. */
 require __DIR__ . '/p1-pipeline-integration.php';
+require __DIR__ . '/publication-without-cdn.php';
+$check_no_cdn = watch_retired_cdn( false );
 $target = 'ja';
 wp_clear_scheduled_hook('swq_ml_history_tick',[$target]);
 delete_option('swq_ml_history_run_'.$target);
@@ -40,4 +42,5 @@ $mode='429';$run=p6_run_item($target,$ids[2]);check($run['status']==='blocked'&&
 $mode='ok';$run=good(SWQ_Multilingual_Relations::history_run_control($target,'resume'),'explicit bounded rate-limit recovery');$run=p6_run_item($target,$ids[2]);check($run['cursor']===3&&$run['next_source']===$ids[3],'confirmed rate limit resumes same article');
 $mode='timeout';$run=p6_run_item($target,$ids[3]);check($run['status']==='blocked'&&$run['cursor']===3&&!pll_get_post($ids[3],$target),'unknown transport outcome blocks without publishing');
 $mode='ok';$n=count($requests);$run=good(SWQ_Multilingual_Relations::history_run_control($target,'resume'),'reviewed retry retains prior receipt');$run=p6_run_item($target,$ids[3]);check($run['status']==='blocked'&&count($requests)===$n,'uncertain paid request cannot be silently repeated');
+$check_no_cdn( 'history publication and blocked recovery' );
 echo "PASS P6 durable history publication, pause, resume, uncertain request protection; zero real API calls\n";

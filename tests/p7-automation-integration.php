@@ -1,6 +1,8 @@
 <?php
 /** Real WordPress, Polylang, Series, Yoast and native WP-Cron; all model and public HTTP are simulated. */
 require __DIR__ . '/p1-pipeline-integration.php';
+require __DIR__ . '/publication-without-cdn.php';
+$check_no_cdn = watch_retired_cdn( true );
 update_option('slytranslate_new_post','0');
 update_option('slytranslate_translate_terms','1');
 $history_ids=[];
@@ -50,4 +52,5 @@ check($task[$key]['targets']['ja']['status']==='completed'&&count($requests)===$
 $bad=source_post('p7-bad');wp_update_post(['ID'=>$bad,'post_status'=>'publish']);$mode='bad-body';p7_drain();$task=SWQ_Multilingual_Relations::auto_status($bad)['tasks'];$key=array_key_first($task);check($task[$key]['targets']['ja']['status']==='failed'&&!pll_get_post($bad,'ja'),'invalid URL output cannot publish or overwrite source');
 $mode='ok';$pre=count($requests);wp_update_post(wp_slash(['ID'=>$bad,'post_content'=>$body."\n<!-- wp:paragraph --><p>缓存配置说明</p><!-- /wp:paragraph -->"]));good(SWQ_Multilingual_Relations::auto_resume($key,'ja'),'explicit recovery after source adjustment');p7_drain();check('publish'===get_post_status(pll_get_post($bad,'ja')),'adjusted source can publish via original task');check(count($requests)>$pre,'new source body identity generates a new request');
 $wire=array_slice($requests,$before);check(!array_filter($wire,static fn($r)=>$r['model']!=='gpt-6.2-sol'||$r['effort']!=='xhigh'||$r['max']!==128000||$r['stream']!==false),'P7 automatic wire policy exact');
+$check_no_cdn( 'article, taxonomy, fourth language and origin recovery' );
 echo "PASS P7 native automatic taxonomy/post publication, tags, fourth language, durable recovery and shared history coordinator; all HTTP simulated\n";

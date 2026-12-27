@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.22.1
+ * Version: 2026.12.27.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -1414,22 +1414,13 @@ final class SWQ_Multilingual_Relations {
 		} );
 	}
 
-	private static function auto_cdn_record( string $key, string $target, string $kind, int $id ): void {
-		$records = self::option( 'swq_ml_auto_publications', [] );
-		$identity = $key . ':' . $target;
-		if ( ! isset( $records[$identity] ) ) {
-			$records[$identity] = [ 'source_id' => $id, 'kind' => $kind, 'target' => $target, 'verified_at' => gmdate( 'c' ) ];
-			if ( ! self::put_option( 'swq_ml_auto_publications', $records ) ) { throw new RuntimeException( 'Could not save automatic CDN work receipt.' ); }
-		}
-	}
-
 	private static function auto_resolve_terms( string $key, array $task, string $target, bool $verify_only = false ) {
 		$id = 'term' === $task['kind'] ? $task['source_id'] : $task['term_id'];
 		if ( 'tag' === $task['kind'] ) {
 			$source_tags = self::post_tags( $task['source_id'] );
 			if ( is_wp_error( $source_tags ) || ! in_array( self::canonical_term( $id ), $source_tags, true ) ) { return is_wp_error( $source_tags ) ? $source_tags : new WP_Error( 'swq_auto_tag_removed', 'The tag is no longer assigned to the published source.' ); }
 		}
-		$resolve = static function () use ( $task, $target, $id, $key, $verify_only ) {
+		$resolve = static function () use ( $task, $target, $id, $verify_only ) {
 			$translated = self::resolve_term( $id, $target, self::CANONICAL_TAG_LANGUAGE, null, null, $verify_only );
 			if ( is_wp_error( $translated ) || ! $translated ) { return $translated; }
 			if ( 'tag' === $task['kind'] ) {
@@ -1448,7 +1439,6 @@ final class SWQ_Multilingual_Relations {
 					}
 				}
 			}
-			if ( ! $verify_only ) { self::auto_cdn_record( $key, $target, 'tag' === $task['kind'] ? 'post' : 'term', $task['source_id'] ); }
 			return $translated;
 		};
 		return $verify_only ? $resolve() : SWQ_AI_Translation_Pipeline::with_automatic_receipts( self::auto_scope( $key, $task, $target ), $resolve );
@@ -1472,19 +1462,13 @@ final class SWQ_Multilingual_Relations {
 		return $deferred;
 	}
 
-	private static function auto_term_step( string $key, array $task, string $target, array $entry, bool &$worked ) {
+	private static function auto_term_step( string $key, array $task, string $target, bool &$worked ) {
 		$resolved = self::auto_resolve_terms( $key, $task, $target, true );
 		if ( is_wp_error( $resolved ) ) { return $resolved; }
 		if ( ! $resolved ) {
 			if ( $worked ) { return null; }
-			$entry['work_started'] = true;
-			$task['targets'][$target] = $entry;
-			if ( ! self::put_option( $key, $task ) ) { return new WP_Error( 'swq_auto_save_failed', 'Could not record independent term work before mutation.' ); }
 			$worked = true;
 			$resolved = self::auto_resolve_terms( $key, $task, $target );
-		} elseif ( ! empty( $entry['work_started'] ) ) {
-			// A previous real operation may have committed the association before its CDN receipt.
-			self::auto_cdn_record( $key, $target, 'tag' === $task['kind'] ? 'post' : 'term', $task['source_id'] );
 		}
 		if ( is_wp_error( $resolved ) ) { return $resolved; }
 		return $resolved ? [ 'status' => 'completed', 'target_id' => $resolved ] : new WP_Error( 'swq_auto_term_incomplete', 'The target term could not be verified.' );
@@ -1534,7 +1518,6 @@ final class SWQ_Multilingual_Relations {
 			}
 			$receipt = self::history_publish( [ 'target' => $target, 'source_hash' => $entry['source_hash'], 'source_group' => $entry['source_group'] ], $id, $job['results'][0] );
 			if ( is_wp_error( $receipt ) ) { return $receipt; }
-			self::auto_cdn_record( $key, $target, 'post', $id );
 			return array_merge( $entry, [ 'status' => 'completed', 'receipt' => $receipt ] );
 		}
 		$source = get_post( $id );
@@ -1622,7 +1605,7 @@ final class SWQ_Multilingual_Relations {
 					$worked = ! empty( $entry['job_id'] );
 				}
 				else {
-					$result = self::auto_term_step( $key, $task, $target, $entry, $worked );
+					$result = self::auto_term_step( $key, $task, $target, $worked );
 					if ( null === $result ) { return true; }
 				}
 			} catch ( Throwable $e ) { $result = new WP_Error( 'swq_auto_exception', 'Automatic translation raised an exception; inspect the native and API receipts.' ); }
@@ -1673,7 +1656,7 @@ final class SWQ_Multilingual_Relations {
 				$entry['status'] = 'pending';
 			} else {
 				if ( 'post' === $task['kind'] && pll_get_post( $task['source_id'], $target ) ) { return new WP_Error( 'swq_auto_partial_target', 'A target translation exists; review it before recovery.' ); }
-				$entry = [ 'status' => 'pending' ] + array_intersect_key( $entry, [ 'work_started' => true ] );
+				$entry = [ 'status' => 'pending' ];
 			}
 			unset( $entry['error'], $entry['message'] ); $entry['retry_confirmed'] = true;
 			$task['targets'][$target] = $entry;

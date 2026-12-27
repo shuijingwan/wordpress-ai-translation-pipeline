@@ -1,5 +1,7 @@
 # P7 前台修复与新增内容自动化工程记录
 
+> 历史记录。下文 CDN 自动清理和补写缓存回执的步骤已经退役。当前操作以[翻译发布与 CDN 自然过期](cdn-cache-policy.md)为准，禁止恢复旧队列。
+
 生产正式基线为主仓库 `332cf116605dcf30162cc0f3d46de6924ad1a0fd`，缓存 `4371edf9e39dcbfddcba862fd83ee488c851d661`，tag-merge `52c5b5060ea68f4538052ad73ffed824d34fe5e3`，链接清理 `560ae59d4467ffc751d5ac9354cf11977b5a760b`，摘要 `e2fd42f3c090aafd7adf24d564b924328a39ff0f`。实际生产 P6 两份 MU Plugin 和三个原有 Cron 辅助文件字节核验一致。已有未跟踪文件保持原样。
 
 ## 前台
