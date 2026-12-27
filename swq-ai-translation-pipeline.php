@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.27.1
+ * Version: 2026.12.28.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -47,6 +47,8 @@ final class SWQ_AI_Translation_Pipeline {
 	private static array $featured_media_text = [];
 	private static string $queue_option = '';
 	private static ?array $history_receipts = null;
+	private static ?array $history_worker = null;
+	private static ?array $transport = null;
 	private static array $translation_context = [];
 	private static bool $native_meta_translation = false;
 
@@ -243,48 +245,328 @@ final class SWQ_AI_Translation_Pipeline {
 		return ( $scope['receipt_prefix'] ?? 'swq_ml_history_api_' ) . hash( 'sha256', serialize( [ $scope['plan'], $scope['source_id'], $scope['target'], $args['body'] ?? '' ] ) );
 	}
 
+	/** Compare bytes in MySQL, not cached options. A stale reader must never own a send. */
+	private static function receipt_read( string $key ) {
+		global $wpdb;
+		$value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $key ) );
+		if ( null === $value && ! $wpdb->last_error ) { return null; }
+		$row = is_string( $value ) ? maybe_unserialize( $value ) : null;
+		return is_array( $row ) && $row && serialize( $row ) === $value ? $row : self::receipt_error();
+	}
+
+	private static function receipt_error(): WP_Error {
+		return new WP_Error( 'swq_history_api_receipt_failed', 'The model receipt could not be persisted or verified. Inspect it before continuing.' );
+	}
+
+	private static function receipt_write( string $key, ?array $before, array $after ): bool {
+		global $wpdb;
+		$sql = null === $before
+			? $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')", $key, serialize( $after ) )
+			: $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND BINARY option_value = %s", serialize( $after ), $key, serialize( $before ) );
+		if ( 1 !== $wpdb->query( $sql ) ) { return false; }
+		wp_cache_delete( $key, 'options' );
+		if ( null === $before ) { wp_cache_delete( 'notoptions', 'options' ); }
+		return self::receipt_read( $key ) === $after;
+	}
+
+	private static function receipt_matches( array $row, array $scope ): bool {
+		return ( $row['plan'] ?? '' ) === $scope['plan'] && ( $row['post_id'] ?? 0 ) === $scope['source_id']
+			&& ( $row['target'] ?? '' ) === $scope['target'] && ( $row['model'] ?? '' ) === self::OPENAI_MODEL
+			&& ( $row['reasoning_effort'] ?? '' ) === self::OPENAI_REASONING_EFFORT && ( $row['stream'] ?? null ) === false
+			&& ( $row['max_completion_tokens'] ?? 0 ) === self::OPENAI_MAX_COMPLETION_TOKENS;
+	}
+
+	/** Ownership changes before transport. A crash after this point leaves an unconfirmed attempt. */
+	private static function begin_attempt( string $key, ?array $before, array $next, string $digest, string $event ) {
+		$next['status'] = 'sent';
+		$next['sent_at'] = gmdate( 'c' );
+		$next['request_sha256'] = $digest;
+		$next['attempt'] = wp_generate_uuid4();
+		if ( ! self::receipt_write( $key, $before, $next ) ) { return self::receipt_error(); }
+		// Install these actions only in a process that owns a durable model attempt.
+		add_action( 'http_api_curl', [ self::class, 'observe_history_curl' ], PHP_INT_MAX, 3 );
+		add_action( 'requests-curl.after_send', [ self::class, 'observe_history_curl_result' ], 0, 0 );
+		add_action( 'http_api_debug', [ self::class, 'record_history_failure' ], 0, 5 );
+		self::$transport = [ 'key' => $key, 'row' => $next ];
+		self::trace_event( $event, [ 'receipt' => $key, 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false ] );
+		return false;
+	}
+
 	private static function history_request_receipt( $preempt, array $args ) {
 		if ( ! self::$history_receipts || false !== $preempt ) { return $preempt; }
 		$key = self::history_receipt_key( $args );
 		if ( ! empty( self::$state['active'] ) ) { self::$state['receipt_key'] = $key; }
-		$receipt = self::fresh_queue_job( $key );
-		if ( $receipt ) {
-			if ( ( $receipt['plan'] ?? '' ) !== self::$history_receipts['plan'] || ( $receipt['post_id'] ?? 0 ) !== self::$history_receipts['source_id'] || ( $receipt['target'] ?? '' ) !== self::$history_receipts['target'] ) {
-				return new WP_Error( 'swq_history_api_identity', 'The stored request receipt does not match the task identity.' );
+		$digest = hash( 'sha256', $args['body'] );
+		$receipt = self::receipt_read( $key );
+		if ( is_wp_error( $receipt ) ) { return $receipt; }
+		if ( $receipt && ( ! self::receipt_matches( $receipt, self::$history_receipts ) || ( $receipt['request_sha256'] ?? $digest ) !== $digest ) ) {
+			return new WP_Error( 'swq_history_api_identity', 'The stored request receipt does not match the task identity.' );
+		}
+		$guard = self::$history_worker['guard'] ?? null;
+		if ( $guard ) {
+			// A changed prompt must not turn a recovery into a fresh paid request.
+			$index = count( self::$history_worker['seen'] );
+			$prior = $guard['prior'][$index] ?? null;
+			if ( ! $receipt || ( $prior && ( $prior !== [ $key, hash( 'sha256', serialize( $receipt ) ) ] || 'received' !== $receipt['status'] ) )
+				|| ( ! $prior && ( $key !== $guard['receipt'] || $digest !== $guard['request_sha256'] ) ) ) {
+				return new WP_Error( 'swq_history_api_identity', 'Recovery requires the original ordered requests and verified responses.' );
 			}
+			if ( ! $prior ) {
+				if ( 'sent' === $receipt['status'] ) { return self::consume_retry( $guard, $receipt ); }
+				self::$history_worker['guard'] = null;
+			}
+		}
+		if ( $receipt ) {
 			if ( 'received' !== $receipt['status'] ) { return new WP_Error( 'swq_history_api_unconfirmed', 'A prior identical request has no verified response; review its receipt before any replay.' ); }
 			$body = self::decode_request_body( $receipt['response']['body'] ?? '' );
-			if ( ! empty( self::$history_receipts['retry_confirmed'] ) && 429 === (int) ( $receipt['response']['response']['code'] ?? 0 ) && empty( $body['usage'] ) && empty( $body['choices'] ) && ! isset( $receipt['prior_rejection'] ) ) {
-				$receipt['prior_rejection'] = [ 'sent_at' => $receipt['sent_at'], 'received_at' => $receipt['received_at'], 'response' => $receipt['response'] ];
-				unset( $receipt['response'], $receipt['received_at'] );
-				$receipt['status'] = 'sent'; $receipt['sent_at'] = gmdate( 'c' );
-				update_option( $key, $receipt, false );
-				if ( self::fresh_queue_job( $key ) !== $receipt ) { return new WP_Error( 'swq_history_api_receipt_failed', 'Could not persist the bounded rate-limit retry.' ); }
-				self::trace_event( 'history_api_confirmed_rate_limit_retry', [ 'receipt' => $key ] );
-				return false;
+			if ( ! empty( self::$history_receipts['retry_confirmed'] ) && 429 === (int) ( $receipt['response']['response']['code'] ?? 0 ) && empty( $body['usage'] ) && empty( $body['choices'] ) && ! isset( $receipt['prior_rejection'] ) && ! isset( $receipt['review'] ) && ! $guard ) {
+				$next = $receipt;
+				$next['prior_rejection'] = [ 'sent_at' => $receipt['sent_at'], 'received_at' => $receipt['received_at'], 'response' => $receipt['response'] ];
+				unset( $next['response'], $next['received_at'] );
+				return self::begin_attempt( $key, $receipt, $next, $digest, 'history_api_confirmed_rate_limit_retry' );
 			}
 			self::trace_event( 'history_api_response_reused', [ 'receipt' => $key ] );
+			self::remember_response( $key, $receipt );
 			return self::guard_openai_response( $receipt['response'], $args, false );
 		}
-		$receipt = [ 'status' => 'sent', 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false, 'plan' => self::$history_receipts['plan'], 'post_id' => self::$history_receipts['source_id'], 'target' => self::$history_receipts['target'], 'sent_at' => gmdate( 'c' ) ];
+		$receipt = [ 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false, 'plan' => self::$history_receipts['plan'], 'post_id' => self::$history_receipts['source_id'], 'target' => self::$history_receipts['target'] ];
 		if ( ! empty( self::$history_receipts['receipt_prefix'] ) ) { $receipt['object_kind'] = self::$history_receipts['object_kind'] ?? 'post'; }
-		if ( ! add_option( $key, $receipt, '', false ) || self::fresh_queue_job( $key ) !== $receipt ) { return new WP_Error( 'swq_history_api_receipt_failed', 'Could not persist the request receipt before model transport.' ); }
-		self::trace_event( 'history_api_request_sent', [ 'receipt' => $key, 'model' => self::OPENAI_MODEL, 'reasoning_effort' => self::OPENAI_REASONING_EFFORT, 'max_completion_tokens' => self::OPENAI_MAX_COMPLETION_TOKENS, 'stream' => false ] );
-		return false;
+		return self::begin_attempt( $key, null, $receipt, $digest, 'history_api_request_sent' );
+	}
+
+	private static function remember_response( string $key, array $receipt ): void {
+		if ( null !== self::$history_worker ) {
+			self::$history_worker['seen'][] = [ $key, hash( 'sha256', serialize( $receipt ) ) ];
+		}
+	}
+
+	private static function owns_transport( array $args, string $url ): bool {
+		return self::$transport && self::$history_receipts && self::OPENAI_CHAT_ENDPOINT === $url
+			&& 'POST' === strtoupper( $args['method'] ?? '' ) && self::$transport['key'] === self::history_receipt_key( $args );
 	}
 
 	private static function record_history_response( $response, array $args ) {
-		if ( self::$history_receipts && is_array( $response ) ) {
-			$key = self::history_receipt_key( $args );
-			$receipt = self::fresh_queue_job( $key );
-			if ( $receipt && 'sent' === $receipt['status'] ) {
-				$receipt['status'] = 'received'; $receipt['received_at'] = gmdate( 'c' );
-				$receipt['response'] = [ 'body' => (string) ( $response['body'] ?? '' ), 'response' => $response['response'] ?? [], 'headers' => [], 'cookies' => [], 'filename' => null ];
-				update_option( $key, $receipt, false );
-				if ( self::fresh_queue_job( $key ) !== $receipt ) { self::guard_openai_response( $response, $args ); return new WP_Error( 'swq_history_api_receipt_failed', 'The returned response could not be safely persisted.' ); }
+		if ( self::$history_receipts && is_array( $response ) && 'POST' === strtoupper( $args['method'] ?? '' ) ) {
+			if ( ! self::owns_transport( $args, self::OPENAI_CHAT_ENDPOINT ) ) { return self::receipt_error(); }
+			$key = self::$transport['key'];
+			$before = self::$transport['row'];
+			self::$transport = null;
+			$receipt = $before;
+			$receipt['status'] = 'received'; $receipt['received_at'] = gmdate( 'c' );
+			$receipt['response'] = [ 'body' => (string) ( $response['body'] ?? '' ), 'response' => $response['response'] ?? [], 'headers' => [], 'cookies' => [], 'filename' => null ];
+			if ( ! self::receipt_write( $key, $before, $receipt ) ) {
+				self::guard_openai_response( $response, $args );
+				return self::receipt_error();
 			}
+			self::remember_response( $key, $receipt );
 		}
 		return self::guard_openai_response( $response, $args );
+	}
+
+	/** Keep only this request's handle until Requests reports its first curl_exec result. */
+	public static function observe_history_curl( $handle, array $args, string $url ): void {
+		if ( ! self::owns_transport( $args, $url ) || ! $handle instanceof CurlHandle ) { return; }
+		if ( isset( self::$transport['handle'] ) ) {
+			throw new WpOrg\Requests\Exception( 'Repeated model transport blocked.', 'swq_history_duplicate_transport' );
+		}
+		self::$transport['handle'] = $handle;
+		$direct = ! ( new WP_HTTP_Proxy() )->is_enabled();
+		foreach ( [ 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'http_proxy', 'HTTP_PROXY' ] as $name ) {
+			if ( getenv( $name ) ) { $direct = false; }
+		}
+		self::$transport['direct'] = $direct && ! empty( $args['sslverify'] ) && ! empty( $args['blocking'] ) && 0 === ( $args['redirection'] ?? null );
+	}
+
+	public static function observe_history_curl_result(): void {
+		$handle = self::$transport['handle'] ?? null;
+		if ( ! $handle || isset( self::$transport['first'] ) ) { return; }
+		$errno = curl_errno( $handle );
+		self::$transport['first'] = $errno;
+		// Requests otherwise executes the POST again on decoding or write failure.
+		if ( CURLE_WRITE_ERROR === $errno || CURLE_BAD_CONTENT_ENCODING === $errno ) {
+			throw new WpOrg\Requests\Exception( 'Model transfer interrupted; replay blocked.', 'swq_history_transfer_interrupted' );
+		}
+	}
+
+	private static function connection_failed_before_send( ?int $errno, ?int $first, bool $direct, string $url, array $metrics, WP_Error $error ): bool {
+		return $direct && self::OPENAI_CHAT_ENDPOINT === $url
+			&& in_array( $errno, [ 6, 7 ], true ) && $errno === $first
+			&& 'http_request_failed' === $error->get_error_code() && str_starts_with( $error->get_error_message(), 'cURL error ' . $errno . ':' )
+			&& 11 === count( $metrics ) && ! array_filter( $metrics, static fn( $v ) => 0 !== $v && 0.0 !== $v );
+	}
+
+	private static function transport_diagnosis( array $attempt, WP_Error $error ): array {
+		$handle = $attempt['handle'] ?? null;
+		$errno = $handle ? curl_errno( $handle ) : null;
+		$info = $handle ? curl_getinfo( $handle ) : [];
+		$metrics = [
+			'http_code' => $info['http_code'] ?? null, 'redirect_count' => $info['redirect_count'] ?? null,
+			'connects' => $handle ? curl_getinfo( $handle, CURLINFO_NUM_CONNECTS ) : null,
+			'proxy_code' => $handle ? curl_getinfo( $handle, CURLINFO_HTTP_CONNECTCODE ) : null,
+			'request_size' => $info['request_size'] ?? null, 'header_size' => $info['header_size'] ?? null,
+			'upload' => $info['size_upload'] ?? null, 'download' => $info['size_download'] ?? null,
+			'connect_time' => $info['connect_time'] ?? null, 'pretransfer_time' => $info['pretransfer_time'] ?? null,
+			'starttransfer_time' => $info['starttransfer_time'] ?? null,
+		];
+		preg_match( '/^cURL error ([0-9]{1,3}):/', $error->get_error_message(), $reported );
+		$proven = self::connection_failed_before_send( $errno, $attempt['first'] ?? null, $attempt['direct'] ?? false, $info['url'] ?? '', $metrics, $error );
+		return [
+			'attempt' => $attempt['row']['attempt'], 'sent_at' => $attempt['row']['sent_at'], 'failed_at' => gmdate( 'c' ),
+			'classification' => $proven ? 'not_submitted' : 'uncertain', 'errno' => $errno, 'first_errno' => $attempt['first'] ?? null,
+			'reported_errno' => isset( $reported[1] ) ? (int) $reported[1] : null, 'direct' => $attempt['direct'] ?? false, 'metrics' => $metrics,
+		];
+	}
+
+	/** WP_Http returns WP_Error before the http_response filter runs. Never persist raw errors or headers. */
+	public static function record_history_failure( $response, $context, $class, array $args, string $url ): void {
+		if ( 'response' !== $context || ! is_wp_error( $response ) || ! self::owns_transport( $args, $url ) ) { return; }
+		$attempt = self::$transport;
+		self::$transport = null;
+		$key = $attempt['key'];
+		$next = $attempt['row'];
+		if ( 'WpOrg\Requests\Requests' !== $class ) { $attempt['direct'] = false; }
+		$failure = self::transport_diagnosis( $attempt, $response );
+		$next['failures'][] = $failure;
+		$saved = self::receipt_write( $key, $attempt['row'], $next );
+		self::trace_event( 'history_api_transport_failed', [ 'receipt' => $key, 'errno' => $failure['errno'], 'classification' => $failure['classification'], 'saved' => $saved ] );
+		if ( $saved && ! empty( self::$history_worker['in_units'] ) && 'not_submitted' === $failure['classification'] && ! isset( $next['review'] ) && count( $next['failures'] ) <= 2 ) {
+			self::$history_worker['defer'] = [
+				'receipt' => $key, 'request_sha256' => $next['request_sha256'], 'receipt_sha256' => hash( 'sha256', serialize( $next ) ),
+				'prior' => self::$history_worker['seen'], 'not_before' => time() + ( 1 === count( $next['failures'] ) ? 60 : 180 ),
+			];
+		}
+	}
+
+	private static function review_key( array $scope ): string {
+		return 'swq_ml_history_review_' . hash( 'sha256', serialize( [ $scope['plan'], $scope['source_id'], $scope['target'] ] ) );
+	}
+
+	/** Check both the coordinator's snapshot and the current, uncached source before any retry. */
+	private static function retry_scope_valid( array $scope, string $source_hash, string $job_id, string $status ): bool {
+		global $wpdb;
+		$id = $scope['source_id'];
+		$run = self::receipt_read( 'swq_ml_history_run_' . $scope['target'] );
+		if ( ! is_array( $run ) || $status !== $run['status'] || $scope['plan'] !== $run['plan'] || $scope['target'] !== $run['target']
+			|| $job_id !== $run['job_id'] || $id !== ( $run['ids'][$run['cursor']] ?? null ) || $run['source_hash'] !== $source_hash
+			|| isset( $run['published'][$id] ) || pll_get_post( $id, $scope['target'] ) ) { return false; }
+		$group = pll_get_post_translations( $id );
+		$expected = $run['source_group'] ?? [];
+		if ( ! is_array( $group ) || ! $group || array_diff_assoc( $group, $expected ) || array_diff_assoc( $expected, $group ) ) { return false; }
+		$source = $wpdb->get_row( $wpdb->prepare( "SELECT ID,post_status,post_title,post_excerpt,post_content,post_date,post_date_gmt FROM {$wpdb->posts} WHERE ID=%d AND post_type='post' AND post_status='publish' AND post_password=''", $id ), ARRAY_N );
+		if ( ! $source ) { return false; }
+		$source[0] = (int) $source[0];
+		return hash_equals( $source_hash, hash( 'sha256', serialize( $source ) ) );
+	}
+
+	/** CLI only. No change to the original sent row or the blocked plan. */
+	public static function review_history_connection( array $options ) {
+		$denied = new WP_Error( 'swq_history_review_denied', 'Review refused. Verify the original blocked job, source, request and prior responses.' );
+		if ( PHP_SAPI !== 'cli' || ! current_user_can( 'manage_options' ) || ! current_user_can( 'publish_posts' )
+			|| true !== ( $options['accept-possible-charge'] ?? false ) || ! class_exists( 'SWQ_Multilingual_Relations' ) ) { return $denied; }
+		foreach ( [ 'plan', 'source-hash', 'job-sha256', 'request-sha256', 'receipt-sha256', 'evidence-sha256' ] as $field ) {
+			if ( ! preg_match( '/^[a-f0-9]{64}$/D', $options[$field] ?? '' ) ) { return $denied; }
+		}
+		$scope = [ 'target' => $options['target'] ?? '', 'source_id' => (int) ( $options['source'] ?? 0 ), 'plan' => $options['plan'] ];
+		$job_id = $options['job'] ?? '';
+		$key = $options['receipt'] ?? '';
+		if ( ! preg_match( '/^[a-z0-9_-]+$/D', $scope['target'] ) || $scope['source_id'] < 1 || ! preg_match( '/^[a-z0-9]+$/D', $job_id )
+			|| ! preg_match( '/^swq_ml_history_api_[a-f0-9]{64}$/D', $key ) ) { return $denied; }
+		return SWQ_Multilingual_Relations::locked( static function () use ( $scope, $job_id, $key, $options, $denied ) {
+			if ( ! self::retry_scope_valid( $scope, $options['source-hash'], $job_id, 'blocked' ) ) { return $denied; }
+			$job = self::receipt_read( 'slytranslate_queue_job_' . $job_id );
+			$run = self::receipt_read( 'swq_ml_history_run_' . $scope['target'] );
+			$row = self::receipt_read( $key );
+			if ( ! is_array( $job ) || ! is_array( $run ) || ! is_array( $row ) || ! self::receipt_matches( $row, $scope )
+				|| $options['job-sha256'] !== hash( 'sha256', serialize( $job ) ) || $options['receipt-sha256'] !== hash( 'sha256', serialize( $row ) )
+				|| 'history_native_item_failed' !== ( $run['error']['code'] ?? '' ) || $scope['source_id'] !== ( $run['error']['source_id'] ?? 0 )
+				|| 'completed' !== $job['status'] || $job_id !== $job['id'] || $job['post_ids'] !== [ $scope['source_id'] ] || $job['target_language'] !== $scope['target']
+				|| $job['options']['history_plan'] !== $scope['plan'] || self::OPENAI_MODEL !== $job['options']['model_slug']
+				|| [ 1, 1, 1, 0, 0 ] !== [ $job['total'], $job['processed'], $job['failed'], $job['succeeded'], $job['skipped'] ]
+				|| 1 !== count( $job['results'] ) || $job['results'][0]['source_post_id'] !== $scope['source_id'] || ! empty( $job['results'][0]['translated_post_id'] )
+				|| 'prompt_network_error' !== ( $job['results'][0]['error_code'] ?? '' ) || 'sent' !== $row['status']
+				|| array_keys( $row ) !== [ 'status', 'model', 'reasoning_effort', 'max_completion_tokens', 'stream', 'plan', 'post_id', 'target', 'sent_at' ] ) { return $denied; }
+			$endpoint = wp_parse_url( self::OPENAI_CHAT_ENDPOINT );
+			$error = $job['results'][0]['error'] ?? '';
+			if ( ! str_contains( $error, 'cURL error 7: Failed to connect to ' . $endpoint['host'] . ' port ' . $endpoint['port'] . ':' ) ) { return $denied; }
+			$prior = [];
+			foreach ( ( '' === ( $options['prior'] ?? '' ) ? [] : explode( ',', $options['prior'] ) ) as $name ) {
+				if ( ! preg_match( '/^swq_ml_history_api_[a-f0-9]{64}$/D', $name ) ) { return $denied; }
+				$previous = self::receipt_read( $name );
+				if ( ! is_array( $previous ) || ! self::receipt_matches( $previous, $scope ) || 'received' !== $previous['status']
+					|| 200 !== (int) ( $previous['response']['response']['code'] ?? 0 ) ) { return $denied; }
+				$prior[] = [ $name, hash( 'sha256', serialize( $previous ) ) ];
+			}
+			$review = [
+				'receipt' => $key, 'receipt_sha256' => $options['receipt-sha256'], 'request_sha256' => $options['request-sha256'], 'prior' => $prior,
+				'source_hash' => $options['source-hash'], 'job' => $job_id, 'job_sha256' => $options['job-sha256'],
+				'evidence_sha256' => $options['evidence-sha256'], 'error_sha256' => hash( 'sha256', $error ), 'errno' => 7,
+				'approved_at' => gmdate( 'c' ), 'approved_by' => get_current_user_id(), 'accepted_uncertainty' => true,
+			];
+			if ( ! self::receipt_write( self::review_key( $scope ), null, $review ) ) { return $denied; }
+			self::trace_event( 'history_api_review_approved', [ 'receipt' => $key, 'post_id' => $scope['source_id'], 'target_language' => $scope['target'] ] );
+			return [ 'status' => 'approved', 'receipt' => $key, 'review_sha256' => hash( 'sha256', serialize( $review ) ) ];
+		} );
+	}
+
+	/** Immutable job fields only. The existing item mutex protects the scheduled delivery. */
+	private static function worker_identity( array $job ): string {
+		unset( $job['swq_connect_retry'] );
+		return hash( 'sha256', serialize( $job ) );
+	}
+
+	private static function start_history_worker( array $job ) {
+		$scope = self::$history_receipts;
+		$guard = $job['swq_connect_retry'] ?? self::receipt_read( self::review_key( $scope ) );
+		$run = self::receipt_read( 'swq_ml_history_run_' . $scope['target'] );
+		if ( is_wp_error( $guard ) || ! is_array( $run ) || $job['post_ids'] !== [ $scope['source_id'] ] || $job['id'] !== $run['job_id'] ) { return self::receipt_error(); }
+		if ( $guard && ( empty( $guard['receipt'] ) || ! is_array( $guard['prior'] ?? null ) || self::OPENAI_MODEL !== $job['options']['model_slug']
+			|| $guard['source_hash'] !== $run['source_hash'] || ! self::retry_scope_valid( $scope, $guard['source_hash'], $job['id'], 'running' ) ) ) { return self::receipt_error(); }
+		self::$history_worker = [ 'job' => $job['id'], 'job_sha256' => self::worker_identity( $job ), 'source_hash' => $run['source_hash'], 'guard' => $guard, 'seen' => [] ];
+		return true;
+	}
+
+	private static function consume_retry( array $guard, array $row ) {
+		$worker = self::$history_worker;
+		$scope = self::$history_receipts;
+		$denied = new WP_Error( 'swq_history_api_unconfirmed', 'No valid unused recovery for this request.' );
+		$job = self::receipt_read( self::$queue_option );
+		if ( ! is_array( $job ) || self::worker_identity( $job ) !== $worker['job_sha256'] || isset( $row['response'] ) || isset( $row['review'] )
+			|| hash( 'sha256', serialize( $row ) ) !== $guard['receipt_sha256'] || ! self::retry_scope_valid( $scope, $guard['source_hash'], $worker['job'], 'running' ) ) { return $denied; }
+		$next = $row;
+		if ( ! empty( $guard['accepted_uncertainty'] ) ) {
+			$original = self::receipt_read( 'slytranslate_queue_job_' . $guard['job'] );
+			if ( empty( $scope['retry_confirmed'] ) || empty( self::$state['payload_chars'] ) || self::$state['post_id'] !== $scope['source_id']
+				|| $guard !== self::receipt_read( self::review_key( $scope ) ) || ! is_array( $original ) || $worker['job'] === $guard['job']
+				|| hash( 'sha256', serialize( $original ) ) !== $guard['job_sha256'] || $original['options'] !== $job['options'] ) { return $denied; }
+			// This CAS is the sole consumption record. Never reset it, including after a crash.
+			$next['review'] = [ 'original' => $row, 'review_sha256' => hash( 'sha256', serialize( $guard ) ), 'consumed_at' => gmdate( 'c' ), 'job' => $worker['job'] ];
+			$event = 'history_api_review_consumed';
+		} else {
+			if ( empty( $row['failures'] ) || ! is_array( $row['failures'] ) ) { return $denied; }
+			$last = end( $row['failures'] );
+			if ( $guard !== ( $job['swq_connect_retry'] ?? null ) || $guard['job'] !== $worker['job'] || $guard['job_sha256'] !== $worker['job_sha256']
+				|| time() < $guard['not_before'] || count( $row['failures'] ) > 2 || 'not_submitted' !== ( $last['classification'] ?? '' )
+				|| $last['attempt'] !== $row['attempt'] ) { return $denied; }
+			$event = 'history_api_connection_retry';
+		}
+		$result = self::begin_attempt( $guard['receipt'], $row, $next, $guard['request_sha256'], $event );
+		if ( false === $result ) { self::$history_worker['guard'] = null; }
+		return $result;
+	}
+
+	/** Keep the same native job unfinished. Its ordinary WP-Cron event and history tick handle recovery. */
+	private static function defer_connection( array &$job ): bool {
+		$worker = self::$history_worker;
+		$retry = $worker['defer'] ?? null;
+		if ( ! $retry || self::worker_identity( $job ) !== $worker['job_sha256']
+			|| ! self::retry_scope_valid( self::$history_receipts, $worker['source_hash'], $worker['job'], 'running' ) ) { return false; }
+		$args = [ $job['id'], self::$history_receipts['source_id'] ];
+		$hook = SlyTranslate\TranslationQueue::WORKER_HOOK;
+		$job['swq_connect_retry'] = $retry + array_intersect_key( $worker, array_flip( [ 'job', 'job_sha256', 'source_hash' ] ) );
+		update_option( self::$queue_option, $job, false );
+		if ( self::fresh_queue_job( self::$queue_option ) !== $job || ( ! wp_next_scheduled( $hook, $args ) && true !== wp_schedule_single_event( $retry['not_before'], $hook, $args, true ) ) ) { return false; }
+		self::trace_event( 'history_api_connection_deferred', [ 'receipt' => $retry['receipt'], 'not_before' => $retry['not_before'], 'post_id' => $args[1], 'target_language' => $job['target_language'] ] );
+		return true;
 	}
 
 	private static function guard_openai_response( $response, array $args, bool $record_usage = true ) {
@@ -861,7 +1143,10 @@ final class SWQ_AI_Translation_Pipeline {
 			$input['target_language'] = $job['target_language'];
 			self::$queue_option = $key;
 			try {
-				$result = self::translate_article( $input );
+				$history_job = $scope && empty( $scope['receipt_prefix'] ) && ! empty( $input['history_plan'] );
+				if ( $history_job && time() < ( $job['swq_connect_retry']['not_before'] ?? 0 ) ) { return; }
+				$result = $history_job ? self::start_history_worker( $job ) : true;
+				if ( ! is_wp_error( $result ) ) { $result = self::translate_article( $input ); }
 			} catch ( Throwable $exception ) {
 				$result = new WP_Error( 'swq_queue_translation_exception', 'The queued translation raised an exception. Review the translation log.' );
 				self::trace_event( 'queue_translation_exception', [ 'post_id' => $post_id, 'type' => get_class( $exception ) ] );
@@ -876,6 +1161,7 @@ final class SWQ_AI_Translation_Pipeline {
 				if ( ! $job || in_array( $post_id, array_column( $job['results'], 'source_post_id' ), true ) ) {
 					return;
 				}
+				if ( is_wp_error( $result ) && self::defer_connection( $job ) ) { return; }
 				self::add_bulk_result( $job, $post_id, $result );
 				++$job['processed'];
 				if ( 'cancelled' !== $job['status'] ) {
@@ -890,6 +1176,8 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 		} finally {
 			self::$queue_option = '';
+			self::$history_worker = null;
+			self::$transport = null;
 			$history = self::$history_receipts;
 			self::$history_receipts = null;
 			wp_set_current_user( $previous_user );
@@ -1193,6 +1481,7 @@ final class SWQ_AI_Translation_Pipeline {
 		$ordered_units = array_merge( $non_content_units, $content_units );
 		$adapter_fields = [];
 
+		if ( null !== self::$history_worker ) { self::$history_worker['in_units'] = true; }
 		foreach ( $ordered_units as $unit ) {
 			if ( self::translation_cancelled() ) {
 				return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
@@ -1281,6 +1570,12 @@ final class SWQ_AI_Translation_Pipeline {
 
 		if ( self::translation_cancelled() ) {
 			return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
+		}
+		if ( null !== self::$history_worker ) {
+			self::$history_worker['in_units'] = false;
+			if ( ! empty( self::$history_worker['guard'] ) ) {
+				return new WP_Error( 'swq_history_api_identity', 'The expected recovery unit was not reached before saving.' );
+			}
 		}
 		SlyTranslate\TranslationProgressTracker::mark_phase( 'saving' );
 		$result = self::apply_validated_package( $prepared, $translations, $validated_translated_content, $adapter_fields );
@@ -2636,6 +2931,7 @@ final class SWQ_AI_Translation_Pipeline {
 			}
 			return $result;
 		} finally {
+			self::$transport = null;
 			unset( self::$state['verified_content'] );
 			if ( ! $full_article ) {
 				self::$state = $previous_state;
@@ -6411,3 +6707,11 @@ PROMPT;
 }
 
 SWQ_AI_Translation_Pipeline::boot();
+
+if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
+	WP_CLI::add_command( 'swq multilingual history-review-connection', static function ( $args, $options ) {
+		$result = SWQ_AI_Translation_Pipeline::review_history_connection( $options );
+		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
+		WP_CLI::line( wp_json_encode( $result ) );
+	} );
+}
