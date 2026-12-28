@@ -246,7 +246,7 @@ foreach ( [ 'ja', 'de' ] as $language ) {
 	p9_dispatch_notice( $diagnostic_id ); p9_dispatch_notice( $diagnostic_id );
 	$mail = $messages[$count]['message'];
 	p9_check( count( $messages ) === $count + 1 && count( $requests ) === $before, 'diagnostic delivery deduplicates without model requests ' . $language );
-	p9_check( 'ja' === $language ? str_contains( $mail, 'https://example.test/boundary说明' ) && str_contains( $mail, 'Gutenberg 区块' ) && str_contains( $mail, '人工确认' ) : ! str_contains( $mail, '人工确认：' ) && str_contains( $mail, '诊断已过期' ), 'actual email source evidence or stale-source suppression ' . $language );
+	p9_check( 'ja' === $language ? ! str_contains( $mail, 'https://example.test/boundary说明' ) && str_contains( $mail, hash( 'sha256', 'https://example.test/boundary说明' ) ) && str_contains( $mail, 'Gutenberg 区块' ) && str_contains( $mail, '人工确认' ) : ! str_contains( $mail, '人工确认：' ) && str_contains( $mail, '诊断已过期' ), 'actual email source evidence or stale-source suppression ' . $language );
 	$terminal_diagnostics[$diagnostic_id] = 'accepted';
 }
 update_option( 'swq_p9_restart_fixture', [ 'terminal' => [ $id => 'accepted', $retry => 'exhausted', $de => 'accepted' ] + $terminal_diagnostics, 'pending' => $pending, 'interrupted' => $interrupted ], false );

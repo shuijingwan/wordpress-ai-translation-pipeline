@@ -64,6 +64,7 @@ namespace {
 		public function get_error_codes(): array { return [ $this->code ]; }
 		public function get_error_messages( $code = '' ): array { return [ $this->message ]; }
 		public function get_error_data( $code = '' ) { return $this->data; }
+		public function add_data( $data, $code = '' ): void { $this->data = $data; }
 	}
 
 	// Top-level Gutenberg AST fixture, as in the existing Paragraph Run tests.
@@ -441,8 +442,8 @@ namespace {
 		'markup' => 'swq_openai_markup_drift',
 		'invalid-paragraph' => 'swq_full_article_paragraph_run_block_element',
 		'shortcode' => 'swq_openai_markup_drift',
-		'url-injection' => 'swq_openai_markup_drift',
-		'url-removal' => 'swq_openai_markup_drift',
+		'url-injection' => 'swq_openai_url_drift',
+		'url-removal' => 'swq_openai_url_drift',
 		'plaintext-url' => 'swq_openai_url_drift',
 		'visible-url' => 'swq_openai_url_drift',
 		'field-wrong-provider-first' => 'swq_field_translation_failed',
@@ -457,6 +458,9 @@ namespace {
 		$body_requests = array_values( array_filter( OfflineSolBuilder::$sent, static fn( array $request ): bool => $request['is_body'] ) );
 		$error_code = is_wp_error( $result ) ? $result->get_error_code() : 'unexpected success';
 		check_sol( $expected_error === $error_code, "$mode returns expected error or offline checkpoint ($error_code)" );
+		if ( in_array( $mode, [ 'url-injection', 'url-removal' ], true ) ) {
+			check_sol( 'link_attribute' === ( $result->get_error_data()['history_diagnosis']['reason'] ?? '' ), "$mode identifies real link attribute damage before generic markup drift" );
+		}
 		$blocked_before_send = str_starts_with( $mode, 'field-' ) || in_array( $mode, [
 			'wrong-provider-first', 'wrong-protocol-first', 'wrong-port-first', 'glm-first', 'wrong-model', 'late-tamper', 'preempted', 'cache-only',
 		], true );

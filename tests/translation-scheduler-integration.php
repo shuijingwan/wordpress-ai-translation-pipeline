@@ -139,6 +139,18 @@ check( 'failed' === $state( $failed )['status'] && 'swq_auto_native_failed' === 
 $coordinator::history_tick( 'ja' );
 $new_notices = array_diff( $notice_keys(), $notices );
 check( 1 === count( $new_notices ) && get_option( reset( $new_notices ) )['task_key'] === $failed, 'one durable ordinary notification' );
+$notice_key = reset( $new_notices );
+$event = substr( $notice_key, strlen( 'swq_ml_history_notice_event_' ) );
+$sent = [];
+$deliver = static function ( $to, $subject, $message ) use ( &$sent ) {
+	$sent[] = [ $subject, $message ];
+	return 'accepted';
+};
+$coordinator::history_notice_send( $event, $deliver );
+$coordinator::history_notice_send( $event, $deliver );
+check( 1 === count( $sent ) && str_contains( $sent[0][0], '覆盖翻译' )
+	&& str_contains( $sent[0][1], $state( $failed )['job_id'] )
+	&& str_contains( $sent[0][1], "auto resume --task=$failed --target=ja" ), 'overwrite notice distinguishes workflow, native ID and recovery' );
 check( 'completed' === $coordinator::history_run_status( 'ja' )['status'], 'failure isolated from historical progress' );
 $changed = $submit( $source_id );
 $coordinator::history_tick( 'ja' );

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.28.1
+ * Version: 2026.12.28.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -1880,7 +1880,7 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 		if ( self::url_order_signature( $protected_source['payload'], self::url_inventory( $protected_source['payload'] ), $protected_source['map'] ) !==
 			self::url_order_signature( $protected_value['payload'], self::url_inventory( $protected_value['payload'] ), $protected_value['map'] ) ) {
-			return new WP_Error( 'swq_openai_url_drift', 'One or more original URLs or query parameters changed during translation.' );
+			return new WP_Error( 'swq_openai_url_drift', 'URL integrity verification failed. Review the recorded evidence.' );
 		}
 		return self::validate_translation( $protected_source['payload'], $protected_value['payload'], $to );
 	}
@@ -3386,15 +3386,17 @@ final class SWQ_AI_Translation_Pipeline {
 			return $plaintext_validation;
 		}
 
-		$markup = self::validate_markup( $payload, $translated_payload );
-		if ( is_wp_error( $markup ) ) {
-			return $markup;
-		}
+		// Diagnose changed link attributes before the broader tag comparison.
 		// Every provider preserves the model-visible URLs, including Plaintext values.
 		$url_signatures = null;
 		$urls = self::validate_exact_urls( $payload, $translated_payload, $url_signatures, $map );
 		if ( is_wp_error( $urls ) ) {
 			return self::history_url_response_error( $content, $protected, $translated_payload, $to, $state, $raw_model_response );
+		}
+
+		$markup = self::validate_markup( $payload, $translated_payload );
+		if ( is_wp_error( $markup ) ) {
+			return $markup;
 		}
 
 		$translation_validation = self::validate_translation( $payload, $translated_payload, $to );
@@ -3473,24 +3475,53 @@ final class SWQ_AI_Translation_Pipeline {
 	}
 
 
+	// Only complete lexical tags own attributes. A quoted value can contain
+	// newlines and '>', but cannot consume another tag or Gutenberg comment.
+	private const URL_MARKUP = <<<'REGEX'
+~<!--.*?-->|</?[a-z][a-z0-9:._-]*+(?=[\s/>])(?:[^<>"']++|"(?:[^"<]++|<(?![a-z!?/]))*+"|'(?:[^'<]++|<(?![a-z!?/]))*+')*+>~is
+REGEX;
+	private const URL_ATTRIBUTES = 'href|src|srcset|action|formaction|poster|cite|background|longdesc|data|xlink:href|data-src|data-srcset|data-href|data-url';
+
+	/** Consume every attribute from the start, including unrelated quoted
+	 * values containing text such as href='...'. Never decode or serialize. */
+	private static function inventory_tag_links( string $tag, int $offset, array &$owners, array &$result ): void {
+		if ( ! preg_match( '~^<([a-z][a-z0-9:._-]*)~i', $tag, $open ) ) { return; }
+		$name = strtolower( $open[1] );
+		$owners[$name] = ( $owners[$name] ?? 0 ) + 1;
+		$pos = strlen( $open[0] );
+		$attribute = <<<'REGEX'
+~\G\s*+([^\s"'<>/=]++)(?:\s*+=\s*+(?:"([^"]*+)"|'([^']*+)'|([^\s>"']++)))?~
+REGEX;
+		while ( preg_match( $attribute, $tag, $match, PREG_UNMATCHED_AS_NULL, $pos ) ) {
+			$pos += strlen( $match[0] );
+			if ( ! preg_match( '~^(?:' . self::URL_ATTRIBUTES . ')$~iD', $match[1] ) ) { continue; }
+			$value = $match[2] ?? $match[3] ?? $match[4] ?? null;
+			if ( null === $value ) { continue; }
+			if ( preg_match( self::PROTECTED_TOKEN_REGEX, $value ) ) {
+				$result['issues'][] = [ 'offset' => $offset, 'value' => '', 'reason' => 'attribute_boundary' ];
+				continue;
+			}
+			$result['link_offsets'][] = $offset + $pos - strlen( $match[0] );
+			$result['attributes'][] = [ strtolower( $match[1] ), $value, $name, $owners[$name] ];
+		}
+	}
+
 	/** Analyze URLs in exact raw text spans. Existing Gutenberg/code/image protection
 	 * runs first for model input; structured tags and escaped program examples retain
 	 * their context here. Explicit schemes never depend on a Unicode word boundary.
 	 */
 	private static function url_inventory( string $text ): array {
-		$result = [ 'urls' => [], 'issues' => [], 'attributes' => [], 'markdown' => [] ];
-		$attributes = <<<'REGEX'
-~(?<![\w:-])(href|src|srcset|action|formaction|poster|cite|background|longdesc|data|xlink:href|data-src|data-srcset|data-href|data-url)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))~iu
-REGEX;
-		preg_match_all( $attributes, $text, $links, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL );
-		$result['attributes'] = array_map( static fn( array $link ): array => [ strtolower( $link[1] ), $link[2] ?? $link[3] ?? $link[4] ], $links );
+		$result = [ 'urls' => [], 'issues' => [], 'attributes' => [], 'markdown' => [], 'operands' => [], 'operand_offsets' => [], 'link_offsets' => [] ];
+		$owners = [];
 		preg_match_all( '~\]\(\s*(?:<([^>]+)>|([^\s<>]+))~u', $text, $markdown, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL );
 		$result['markdown'] = array_map( static fn( array $link ): string => $link[1] ?? $link[2], $markdown );
 
 		// Match complete lexical tags, including quoted attributes and comments.
 		// Unlike HTML reserialization, this preserves every original entity byte.
-		$markup = '~<!--.*?-->|</?[a-z][a-z0-9:-]*\b(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>~isu';
-		preg_match_all( $markup, $text, $tags, PREG_OFFSET_CAPTURE );
+		if ( false === preg_match_all( self::URL_MARKUP, $text, $tags, PREG_OFFSET_CAPTURE ) ) {
+			$result['issues'][] = [ 'offset' => 0, 'value' => '', 'reason' => 'invalid_markup' ];
+			return $result;
+		}
 		$cursor = 0;
 		$code_depth = 0;
 		$paragraph_code = false;
@@ -3507,6 +3538,7 @@ REGEX;
 			} else {
 				self::scan_url_text( $visible, $cursor, false, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
 			}
+			self::inventory_tag_links( $tag, $offset, $owners, $result );
 			$previous_tag = $tag;
 			self::scan_url_segment( $tag, $offset, true, false, $result );
 			if ( preg_match( '~^<(script|style|pre|code|kbd|samp|textarea)\b~i', $tag ) ) {
@@ -3529,10 +3561,72 @@ REGEX;
 		return 1 === preg_match( '~(?:^|<br\s*/?>)\s*(?:(?:(?:public|private|protected|static|async)\s+)*function\s+[a-z_$][\w$]*\s*\(|(?:var|let|const)\s+[a-z_$][\w$]*\s*=|\$[a-z_]\w*\s*=|if\s*\([^\r\n<]+\)\s*\{)~imu', $text );
 	}
 
+	/** Read one literal value inside a single line and region, without decoding
+	 * entities. Only a protocol search prefix may omit its closing quote. */
+	private static function example_value_end( string $line, int $start, string $assignment ): ?int {
+		$end = $start + strcspn( $line, " \t<>", $start );
+		if ( $end === $start ) { return null; }
+		$quote = <<<'REGEX'
+~\G(?:\\?["']|&(?:quot|apos|#34|#39|#x22|#x27);)~i
+REGEX;
+		if ( ! preg_match( $quote, $line, $open, 0, $start ) ) {
+			// A list with spaces needs delimiters to separate it from prose.
+			if ( false !== stripos( $assignment, 'srcset' ) && '' !== trim( substr( $line, $end ) ) ) { return null; }
+			return $end;
+		}
+		$from = $start + strlen( $open[0] );
+		$close = strpos( $line, $open[0], $from );
+		if ( false !== $close ) { return $close + strlen( $open[0] ); }
+		$literal = substr( $line, $from, $end - $from );
+		return preg_match( '~^(?:SWQURL\d{6}END|(?:https?|wss?|ftp)://)$~iD', $literal ) ? $end : null;
+	}
+
+	/** Keep raw example bytes and their place among existing anchors. URL
+	 * tokens belong to the value. Other markers and line breaks end its scope. */
+	private static function inventory_link_examples( string $text, int $offset, array &$result ): void {
+		if ( ! str_contains( $text, '=' ) ) { return; }
+		$boundary = '~\R|(?!SWQURL)' . substr( self::PROTECTED_TOKEN_REGEX, 1, -1 ) . '~u';
+		$parts = preg_split( $boundary, $text, -1, PREG_SPLIT_NO_EMPTY | PREG_SPLIT_OFFSET_CAPTURE );
+		if ( false === $parts ) {
+			$result['issues'][] = [ 'offset' => $offset, 'value' => '', 'reason' => 'invalid_text' ];
+			return;
+		}
+		// A Latin identifier, namespace or compound attribute must not match
+		// by suffix. CJK prose may touch the example without a space.
+		$name = '(?<![a-z0-9_:-])(?:' . self::URL_ATTRIBUTES . ')';
+		$pattern = '~(&lt;/?[a-z][a-z0-9:._-]*\b.*?&gt;)|' . $name . '\h*(?:\R\h*)?=\h*~iu';
+		foreach ( $parts as $index => [ $line, $start ] ) {
+			// Only the name may come from the preceding line. Require exactly
+			// one line break and no intervening marker. Never extend a value.
+			if ( $index && preg_match( '~^\h*=~u', $line ) ) {
+				$previous = $parts[$index - 1][1];
+				if ( preg_match( '~' . $name . '\h*\R\z~iu', substr( $text, $previous, $start - $previous ), $tail ) ) {
+					$line = $tail[0] . $line;
+					$start -= strlen( $tail[0] );
+				}
+			}
+			$cursor = 0;
+			while ( $cursor < strlen( $line ) ) {
+				$found = preg_match( $pattern, $line, $match, PREG_OFFSET_CAPTURE, $cursor );
+				if ( 0 === $found ) { break; }
+				[ $prefix, $at ] = $match[0] ?? [ '', $cursor ];
+				$end = $at + strlen( $prefix );
+				$cursor = isset( $match[1] ) ? $end : self::example_value_end( $line, $end, $prefix );
+				if ( false === $found || null === $cursor ) {
+					$result['issues'][] = [ 'offset' => $offset + $start + $at, 'value' => $prefix, 'reason' => 'example_boundary' ];
+					break;
+				}
+				$result['operand_offsets'][] = $offset + $start + $at;
+				$result['operands'][] = substr( $line, $at, $cursor - $at );
+			}
+		}
+	}
+
 	/** Escaped PHP/HTML examples can span ordinary <br> tags. Their explicit
 	 * delimiters establish code context without interpreting arbitrary // text.
 	 */
 	private static function scan_url_text( string $text, int $offset, bool $structured, bool $code, bool &$escaped_code, array &$result ): void {
+		self::inventory_link_examples( $text, $offset, $result );
 		$code = $code || self::has_program_line( $text );
 		$existing_tokens = substr( self::PROTECTED_TOKEN_REGEX, 1, -1 );
 		preg_match_all( '~&lt;(?:\?php\b|script\b|style\b|/script\b|/style\b)|\?&gt;|' . $existing_tokens . '~iu', $text, $markers, PREG_OFFSET_CAPTURE );
@@ -3691,7 +3785,7 @@ REGEX;
 	}
 
 	private static function url_signature( array $inventory ): array {
-		return [ array_column( $inventory['urls'], 'value' ), $inventory['attributes'], $inventory['markdown'] ];
+		return [ array_column( $inventory['urls'], 'value' ), $inventory['attributes'], $inventory['markdown'], $inventory['operands'] ];
 	}
 
 	/** Compare URI order across prose tokens, structured URL attributes and
@@ -3699,6 +3793,8 @@ REGEX;
 	 * reorder within its existing permitted sentence/anchor interval. */
 	private static function url_order_signature( string $text, array $inventory, array $map ): array {
 		$events = [];
+		foreach ( $inventory['operand_offsets'] as $index => $offset ) { $events[$offset] = [ 'example', $inventory['operands'][$index] ]; }
+		foreach ( $inventory['link_offsets'] as $index => $offset ) { $events[$offset] = [ 'attribute', $inventory['attributes'][$index] ]; }
 		foreach ( $inventory['urls'] as $entry ) { $events[$entry['offset']] = [ 'url', $entry['value'] ]; }
 		preg_match_all( self::PROTECTED_TOKEN_REGEX, $text, $tokens, PREG_OFFSET_CAPTURE );
 		foreach ( $tokens[0] as [ $token, $at ] ) {
@@ -3728,7 +3824,7 @@ REGEX;
 		$signatures = [ $expected, $actual ];
 		if ( $before['issues'] || $after['issues'] || $expected !== $actual || ! self::url_token_sequence_valid( $source, $translated )
 			|| self::url_order_signature( $source, $before, $protected_map ) !== self::url_order_signature( $translated, $after, $protected_map ) ) {
-			return new WP_Error( 'swq_openai_url_drift', 'One or more original URLs or query parameters changed during translation.' );
+			return new WP_Error( 'swq_openai_url_drift', 'URL integrity verification failed. Review the recorded evidence.' );
 		}
 		return true;
 	}
@@ -3764,7 +3860,7 @@ REGEX;
 		$tokens = self::url_tokens_in_order( $translated );
 		if ( self::url_tokens_in_order( $source ) !== $tokens || substr_count( strtolower( $translated ), 'swqurl' ) !== count( $tokens ) ) { return false; }
 		// A URL token represents visible text, not an attribute, comment or tag.
-		preg_match_all( '~<!--.*?-->|</?[a-z][a-z0-9:-]*\b(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>~isu', $translated, $tags );
+		if ( false === preg_match_all( self::URL_MARKUP, $translated, $tags ) ) { return false; }
 		foreach ( $tags[0] as $tag ) { if ( self::url_tokens_in_order( $tag ) ) { return false; } }
 		return true;
 	}
@@ -3780,6 +3876,8 @@ REGEX;
 			$right = substr( $payload, $offset + strlen( $token ) );
 			$prefix = preg_match( '/[\p{L}\p{N}_]\z/u', $left ) && ! preg_match( '/SWQ(?!URL)[A-Z]+\d{6}END\z/', $left ) ? ' ' : '';
 			$suffix = preg_match( '/\A[\p{L}\p{N}.,;!?:\/#&=%_~+\-、。，；！？：]/u', $right ) && ! preg_match( '/\ASWQ(?!URL)[A-Z]+\d{6}END/', $right ) ? ' ' : '';
+			// An escaped closing quote is already a delimiter, not adjacent prose.
+			if ( preg_match( '~^&(?:quot|apos|gt|#(?:34|39|62)|#x(?:22|27|3e));~i', $right ) ) { $suffix = ''; }
 			if ( preg_match( '/\A[，。；！？、]/u', $right ) && preg_match( '/\p{Han}\z/u', $left ) ) { $prefix = ''; $suffix = ''; }
 			// A space before a URI can make the following closing punctuation
 			// ambiguous. Keep the adjacent Han context for the strict re-scan.
@@ -3841,33 +3939,49 @@ REGEX;
 	/** The shared inventory supplies evidence; diagnosis never guesses a URL
 	 * boundary or instructs a source edit merely because a model response failed. */
 	private static function history_url_diagnosis( string $content, array $protected, string $output, string $target ): array {
-		$lines = [ '实际模型响应未通过 URL 完整性校验。源侧已通过 URL 识别预检；请检查实际付费回执及正式失败恢复方式。' ];
-		if ( ! self::url_token_sequence_valid( $protected['payload'], $output ) ) {
-			$lines[] = '已确认存在模型输出完整性问题：实际响应缺失、重复、改变、移动或错误放置了 URL 保护标记。请核实模型输出；没有依据要求修改原文。';
+		$input = $protected['payload'];
+		$before = self::url_inventory( $input );
+		$after = self::url_inventory( $output );
+		if ( ! self::url_token_sequence_valid( $input, $output ) ) {
+			$reason = 'url_token';
+			$detail = '已确认存在模型输出完整性问题：URL 保护标记缺失、重复、改变、移动或位置错误。';
+		} elseif ( $after['issues'] ) {
+			$reason = 'response_boundary';
+			$detail = '响应中的 URI 或属性边界无法可靠确定。';
+		} elseif ( $before['attributes'] !== $after['attributes'] ) {
+			$reason = 'link_attribute';
+			$detail = '完整 HTML 标签中的链接属性值、数量、顺序或所属标签不一致。';
+		} elseif ( $before['operands'] !== $after['operands'] ) {
+			$reason = 'technical_fragment';
+			$index = 0;
+			while ( isset( $before['operands'][$index] ) && $before['operands'][$index] === ( $after['operands'][$index] ?? null ) ) { ++$index; }
+			$detail = sprintf( '第 %d 个链接技术示例的内容、数量或顺序不一致，请核对回执及识别范围。', $index + 1 );
+		} elseif ( self::url_signature( $before ) !== self::url_signature( $after ) ) {
+			$reason = 'url_value';
+			$detail = '已确认存在模型输出完整性问题：链接值、顺序或数量不一致。';
+		} elseif ( self::url_order_signature( $input, $before, $protected['map'] ) !== self::url_order_signature( $output, $after, $protected['map'] ) ) {
+			$reason = 'url_position';
+			$detail = '链接或保护标记与结构锚点的相对位置不一致。';
+		} elseif ( is_wp_error( self::restore_checked_urls( $output, $protected['map'] ) ) ) {
+			$reason = 'restored_boundary';
+			$detail = '恢复原始 URI 后译文边界未通过严格复核。';
 		} else {
-			$before = self::url_inventory( $protected['payload'] );
-			$after = self::url_inventory( $output );
-			if ( $after['issues'] ) {
-				$lines[] = '响应包含无法可靠确定边界的 URI，严格校验已阻止保存。';
-			} elseif ( self::url_signature( $before ) !== self::url_signature( $after ) ) {
-				$lines[] = '已确认模型输出的 URL 值、顺序、重复数量或链接属性发生变化。';
-			} elseif ( is_wp_error( self::restore_checked_urls( $output, $protected['map'] ) ) ) {
-				$lines[] = '模型响应恢复为原始 URI 后，实际文本边界无法通过同一识别器的严格复核；没有依据要求修改原文。';
-			}
+			$reason = 'unconfirmed';
+			$detail = '本次复核未发现确定的链接差异，请核对回执版本及校验器对技术文本的识别。';
 		}
-		return [ 'body_sha256' => hash( 'sha256', $content ), 'target' => $target, 'lines' => $lines ];
+		$lines = [ '源侧已通过 URL 预检。' . $detail, '请核实原请求和实际回执，暂无依据要求修改中文原文。' ];
+		return [ 'body_sha256' => hash( 'sha256', $content ), 'target' => $target, 'reason' => $reason, 'lines' => $lines ];
 	}
 
 	private static function history_url_response_error( string $content, array $protected, string $output, string $target, array $state, string $raw ): WP_Error {
-		$error = new WP_Error( 'swq_openai_url_drift', 'One or more original URLs or query parameters changed during translation.' );
-		if ( self::$history_receipts && empty( self::$history_receipts['receipt_prefix'] ) ) {
-			try {
-				$diagnosis = self::history_url_diagnosis( $content, $protected, $output, $target );
-				$diagnosis['receipt'] = $state['receipt_key'] ?? '';
-				$diagnosis['response_sha256'] = hash( 'sha256', trim( $raw ) );
-				$error->add_data( [ 'history_diagnosis' => $diagnosis ] );
-			} catch ( Throwable $e ) { error_log( 'SWQ history URL diagnosis unavailable.' ); }
-		}
+		$error = new WP_Error( 'swq_openai_url_drift', 'URL integrity verification failed. Review the recorded evidence.' );
+		// The legacy data key is shared by history, automatic, ordinary and overwrite jobs.
+		try {
+			$diagnosis = self::history_url_diagnosis( $content, $protected, $output, $target );
+			$diagnosis['receipt'] = $state['receipt_key'] ?? '';
+			$diagnosis['response_sha256'] = hash( 'sha256', trim( $raw ) );
+			$error->add_data( [ 'history_diagnosis' => $diagnosis ] );
+		} catch ( Throwable $e ) { error_log( 'SWQ URL diagnosis unavailable.' ); }
 		return $error;
 	}
 
@@ -3902,13 +4016,14 @@ REGEX;
 				$line = $locations ? 'Gutenberg 区块 ' . implode( '、', $locations ) : '正文（请核实包含该 URI 的实际区块）';
 			}
 			$line .= '，原因：' . ( $issue['reason'] ?? 'unknown' );
-			// Do not transmit query parameters, credentials, secrets or full content.
-			if ( '' !== $value && strlen( $value ) <= 180 && ! preg_match( '~[?@\r\n]|password|passwd|secret|authorization|bearer|api[_-]?key|access[_-]?token~i', $value ) ) { $line .= '，原始片段：' . $value; }
+			// Paths and fragments can also contain secrets. Keep a fingerprint,
+			// the block/field location and the machine-readable reason only.
+			if ( '' !== $value ) { $line .= '，片段摘要 SHA-256：' . hash( 'sha256', $value ); }
 			$lines[$line] = $line;
 		}
 		$lines = array_values( $lines );
 		$lines[] = '人工确认：核实完整 URI 的真实起止边界，将完整技术地址设置为行内代码或保留正常超链接。代码示例应以其原有准确语言的正式代码块保护。保留原字符、查询参数和链接语义后再按正式机制恢复。';
-		return [ 'body_sha256' => hash( 'sha256', $content ), 'target' => $target, 'lines' => $lines ];
+		return [ 'body_sha256' => hash( 'sha256', $content ), 'target' => $target, 'reason' => 'source_boundary', 'lines' => $lines ];
 	}
 
 	private static function history_url_candidate_valid( string $candidate, array $protected, string $output, string $target ): bool {
@@ -4162,7 +4277,13 @@ REGEX;
 				$lines = preg_split( '/\R/u', $visible );
 				$editable = false;
 				foreach ( $lines as $index => $line ) {
-					if ( self::plaintext_machine_line( $line ) ) {
+					// In an explicit code block freeze standalone paths and host:word
+					// templates verbatim. Never accept a template as a usable authority.
+					$code_literal = 'code_block_pro' === $type && (
+						preg_match( '~^\h*[a-z0-9._-]*/(?!/)[a-z0-9._/\~-]*\h*$~iuD', $line )
+						|| preg_match( '~^\h*https?://(?:[\p{L}\p{N}_-]+\.)+[\p{L}\p{N}_-]+:\p{L}[\p{L}_-]*\h*$~iuD', $line )
+					);
+					if ( $code_literal || self::plaintext_machine_line( $line ) ) {
 						$token = $replace_block( [ $line ] );
 						$fixed_lines[$token] = $line;
 						$lines[$index] = $token;
