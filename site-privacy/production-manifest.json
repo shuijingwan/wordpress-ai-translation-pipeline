@@ -3,13 +3,19 @@
   "snippets": {
     "controller": {
       "id": 17917,
-      "title": "Google Analytics (GA4)",
-      "sha256": "6c9502ddaa1eca0245f87512537fdc481e8b1a3e0cf8a8b3ea5b58db284c4443",
+      "title": "GA4 与百度统计隐私同意控制",
+      "sha256": "15c3c464f4c958b7cff3b4e7b863f915010caaaba150ea9e76f0e26499990c4c",
       "code_type": "html",
       "location": "site_wide_header",
       "priority": 10,
       "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "new_title": "GA4 与百度统计隐私同意控制"
+      "slug": "google-analytics-ga4",
+      "status": "publish",
+      "auto_insert": 1,
+      "use_rules": false,
+      "file": "analytics-consent.html",
+      "candidate_sha256": "3c3e84ec70d033c163ec0b8b03a7e2535dc6df9b0e9b9718d201580e6a6fbd03",
+      "candidate_priority": 9
     },
     "duplicate": {
       "id": 17860,
@@ -18,7 +24,9 @@
       "code_type": "js",
       "location": "site_wide_header",
       "priority": 10,
-      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "slug": "%e6%a0%87%e7%ad%be%e4%ba%91%e4%bc%98%e5%8c%96",
+      "status": "draft"
     },
     "advertising": {
       "id": 18205,
@@ -27,74 +35,111 @@
       "code_type": "html",
       "location": "site_wide_header",
       "priority": 10,
-      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "slug": "google-adsense",
+      "status": "publish",
+      "auto_insert": 1,
+      "use_rules": false
     },
     "shared": {
       "id": 19367,
       "title": "修复多域名动态首页链接",
-      "sha256": "de71a8ffe66b79469fb5c708c56a8feda66890ee61c11bf530b2ab02332ef268",
+      "sha256": "dd5821a30174f6a32a4607b90ccc6531bab74d19b0c09f87345cb12e82d41bb4",
       "code_type": "php",
       "location": "everywhere",
       "priority": 10,
-      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      "rules_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "slug": "%e4%bf%ae%e5%a4%8d%e5%a4%9a%e5%9f%9f%e5%90%8d%e7%ab%99%e7%82%b9%e6%a0%87%e9%a2%98%e9%a6%96%e9%a1%b5%e9%93%be%e6%8e%a5",
+      "status": "publish",
+      "auto_insert": 1,
+      "use_rules": false
+    },
+    "cta": {
+      "id": 17941,
+      "title": "完美替代 16 条 Ad Inserter 规则的 PHP 代码",
+      "location": "after_post",
+      "code_type": "php",
+      "priority": 10,
+      "auto_insert": 1,
+      "use_rules": false,
+      "sha256": "15074aece400758c2165771cc5d87d38f97f8ecc8d7debaa6da0e1b5d82ab9f7",
+      "rules_sha256": "3bba8e0d38a9f7ac93afa1b984bce0729d7c31afffbb89cd403b00f02471cd4f",
+      "status": "publish"
     }
   },
   "policies": {
     "zh": {
       "id": 8034,
-      "sha256": "d9b6944619c243a8f176fa206a5d5366938c788857103e7ee5af3771c5f4b2ce",
+      "sha256": "92bd7d241b03aadbbe63e0ca335243768091f3c7948a88d2fccc6af5d6dad5e3",
       "slug": "%e9%9a%90%e7%a7%81%e6%94%bf%e7%ad%96",
       "title": "隐私政策",
       "url": "https://www.shuijingwanwq.com/隐私政策/",
-      "file": "policies/zh.html"
+      "file": "policies/zh.html",
+      "status": "publish",
+      "candidate_sha256": "7d8b2298e87bd59e4d2f276e439c0a83560568d2da3f19cf4fc6969466cd8d54"
     },
     "en": {
       "id": 20110,
-      "sha256": "63819c417b32ba31058a1d1dc2e0d90b34be63e91aadbd2c71c9cc249e1abf32",
+      "sha256": "c704bcd2c524735dfac0beabe3b4f86e7bb9924cbbb95c10f0eea669b52df92f",
       "slug": "privacy-policy",
       "title": "Privacy Policy",
       "url": "https://en.shuijingwanwq.com/privacy-policy/",
-      "file": "policies/en.html"
+      "file": "policies/en.html",
+      "status": "publish",
+      "candidate_sha256": "d821129c3717a9c298740c2657e7236c655440c8d1050d80ceaf1663bc20c017"
     },
     "ja": {
       "id": 28423,
-      "sha256": "399f9fcd3c338b841b5f0f7991706fc3fc7f721facd68afdfa9879f61dc2dd00",
+      "sha256": "ca31b82a7dc7b6dec3251ed5ed3dc745d2791e801a975050abd87a832416c6a9",
       "slug": "%e3%83%97%e3%83%a9%e3%82%a4%e3%83%90%e3%82%b7%e3%83%bc%e3%83%9d%e3%83%aa%e3%82%b7%e3%83%bc",
       "title": "プライバシーポリシー",
       "url": "https://ja.shuijingwanwq.com/プライバシーポリシー/",
-      "file": "policies/ja.html"
+      "file": "policies/ja.html",
+      "status": "publish",
+      "candidate_sha256": "cce12b74176a4e9d081a48884112718a6e4c63f3647d8a5f38547dcafdd5c25d"
     }
   },
   "menus": {
     "zh": {
       "id": 17749,
-      "sha256": "42b5c0f7ab069f9e20f01931883d97e60d99fc94abedef0ca137622c461b2785",
+      "sha256": "738519a358a832e68585d64dc0929f25efed1ff1878a5115beba66a5f43ce7e5",
       "label": "隐私政策",
       "choices_label": "隐私选择",
-      "policy_link_exists": false
+      "title": "菜单",
+      "slug": "%e8%8f%9c%e5%8d%95",
+      "status": "publish"
     },
     "en": {
       "id": 17750,
-      "sha256": "2543cda4efad9861896358adf80b81354eb4643a3589e2ac075e83a2adeb00a7",
+      "sha256": "75f6288ccddaaae3c5490e4e5e2b5999596fe2777aaec3022a8990995b841f65",
       "label": "Privacy Policy",
       "choices_label": "Privacy choices",
-      "policy_link_exists": false
+      "title": "菜单 2",
+      "slug": "%e8%8f%9c%e5%8d%95-2",
+      "status": "publish"
     },
     "ja": {
       "id": 28426,
-      "sha256": "c7057bcb004f3846fa79a09d12f75a751359a81e08c7cc8160b773c80d2e7875",
+      "sha256": "28afd364712fa284eaba980220902cdf2c69e71eb88953669e1a2ae1125fdd04",
       "label": "プライバシーポリシー",
       "choices_label": "プライバシー設定",
-      "policy_link_exists": true
+      "title": "日本語フッターメニュー",
+      "slug": "%e6%97%a5%e6%9c%ac%e8%aa%9e%e3%83%95%e3%83%83%e3%82%bf%e3%83%bc%e3%83%a1%e3%83%8b%e3%83%a5%e3%83%bc",
+      "status": "publish"
     }
   },
   "original_groups": [
     {
       "zh": 8034,
+      "en": 20110,
       "ja": 28423
-    },
-    {
-      "en": 20110
     }
-  ]
+  ],
+  "schema": "p8-maintenance-20261227-priority9",
+  "domains": {
+    "en": "https://en.shuijingwanwq.com",
+    "zh": "https://www.shuijingwanwq.com",
+    "ja": "https://ja.shuijingwanwq.com"
+  },
+  "translation_slug": "pll_6b27e93a67b42"
 }

@@ -8,256 +8,329 @@ const gaID = 'G-TEST123';
 const baiduID = '00000000000000000000000000000000';
 const source = fs.readFileSync(path.join(__dirname, '../site-privacy/analytics-consent.html'), 'utf8')
   .match(/<script>([\s\S]*?)<\/script>/)[1]
-  .replace(/const gaID = '[^']+';/, `const gaID = '${gaID}';`)
-  .replace(/const baiduID = '[^']+';/, `const baiduID = '${baiduID}';`);
+  .replace(/G-[A-Z0-9]+/, gaID)
+  .replace(/[a-f0-9]{32}/, baiduID);
 
-function fixture({search = '', ready = true, privacy = false} = {}) {
+function fixture({ga = gaID, baidu = baiduID, saved = new Map(), storageBlocked = false, synchronous} = {}) {
   const requests = [];
-  const timers = [];
+  const button = {hidden: true};
+  const document = {
+    createElement: () => ({}),
+    head: {appendChild: script => requests.push(script.src)},
+    querySelectorAll: () => [button],
+    addEventListener: (type, fn) => { if (type === 'click') button.onclick = (isTrusted = true) => {
+      const event = {isTrusted, button: 0, target: {closest: () => button}, preventDefault() { this.defaultPrevented = true; }};
+      fn(event);
+      return event.defaultPrevented;
+    }; }
+  };
   const handlers = {};
-  const privacyButton = privacy ? {hidden: true, closest: () => privacyButton} : null;
-  let revocations = 0;
-  let callback;
-  let status = 3;
-  let registrations = 0;
+  const storage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key)
+  };
   const window = {
-    URLSearchParams,
-    location: {search},
-    document: {
-      createElement: () => ({}),
-      head: {appendChild: script => requests.push(script.src)},
-      querySelectorAll: selector => selector === 'button[data-swq-privacy-revoke]' && privacyButton ? [privacyButton] : [],
-      addEventListener: (name, fn) => { handlers[name] = fn; }
+    get localStorage() {
+      if (storageBlocked) throw new Error('storage blocked');
+      return storage;
     },
-    setTimeout: fn => timers.push(fn),
-    googlefc: {
-      callbackQueue: [],
-      ConsentModePurposeStatusEnum: {
-        CONSENT_MODE_PURPOSE_STATUS_GRANTED: 1,
-        CONSENT_MODE_PURPOSE_STATUS_DENIED: 2,
-        CONSENT_MODE_PURPOSE_STATUS_NOT_APPLICABLE: 3,
-        CONSENT_MODE_PURPOSE_STATUS_UNKNOWN: 0,
-        CONSENT_MODE_PURPOSE_STATUS_NOT_CONFIGURED: 4
-      },
-      getGoogleConsentModeValues: () => ({analyticsStoragePurposeConsentStatus: status}),
-      showRevocationMessage: () => { revocations++; }
-    },
-    __tcfapi: (command, version, listener) => {
+    addEventListener: (type, fn) => { handlers[type] = fn; }
+  };
+  let listener;
+  function ready(entry = window.googlefc.callbackQueue[0]) {
+    window.__tcfapi = (command, version, callback) => {
       assert.equal(command, 'addEventListener');
       assert.equal(version, 2);
-      registrations++;
-      callback = listener;
-    }
-  };
-  window.window = window;
-  vm.runInNewContext(source, window);
-  const modeReady = () => window.googlefc.callbackQueue.find(entry => entry.CONSENT_MODE_DATA_READY)
-    .CONSENT_MODE_DATA_READY();
-  if (ready) modeReady();
-  return {
-    window, requests, modeReady, privacyButton,
-    domReady: () => handlers.DOMContentLoaded(),
-    clickPrivacy() {
-      let prevented = false;
-      handlers.click({button: 0, target: privacyButton || {closest: () => null}, preventDefault: () => { prevented = true; }});
-      return prevented;
-    },
-    executeAgain: () => vm.runInNewContext(source, window),
-    fail() { callback(null, false); },
-    revocations: () => revocations,
-    decide(tcString, purposes, eventStatus = 'useractioncomplete', gdprApplies = true) {
-      callback({eventStatus, tcString, gdprApplies, cmpStatus: 'loaded', publisher: {consents: purposes}}, true);
-    },
-    mode(value, update) {
-      status = value;
-      if (update) window.gtag('consent', 'update', {analytics_storage: update});
-    },
-    flush() {
-      while (timers.length) timers.shift()();
-    },
-    registrations: () => registrations,
-    googleEnabled: () => !window['ga-disable-' + gaID],
-    baiduEnabled: () => window._hmt?.at(-1)?.[1] ?? false
-  };
+      listener = callback;
+    };
+    entry.CONSENT_API_READY();
+  }
+  function choice(purposes, eventStatus = 'useractioncomplete', overrides = {}) {
+    // Synthetic PublisherTC type 3, with the configured purpose bits.
+    const bits = 0x6000 | (purposes[1] ? 0x1000 : 0) | (purposes[8] ? 0x20 : 0);
+    const segment = Buffer.from([bits >> 8, bits & 255, 0, 0, 0, 0, 0, 0]).toString('base64url');
+    listener({cmpStatus: 'loaded', gdprApplies: true, eventStatus, tcString: 'mock.' + segment,
+      publisher: {consents: purposes}, ...overrides}, true);
+  }
+  if (synchronous) {
+    window.googlefc = {callbackQueue: {push(entry) {
+      ready(entry);
+      choice(synchronous, 'tcloaded');
+    }}};
+  }
+  const run = () => vm.runInNewContext(source.replace(gaID, ga).replace(baiduID, baidu), {window, document});
+  run();
+  run();
+  return {window, requests, ready, choice, button, saved, handlers, fail: () => listener(null, false)};
 }
 
-test('default and pending applicable choice cannot be bypassed by a later not applicable signal', () => {
-  const f = fixture();
-  assert.equal(f.window.dataLayer[0][1], 'default');
-  assert.equal(f.window.dataLayer[0][2].analytics_storage, 'denied');
-  f.decide('', {}, 'cmpuishown');
-  f.decide('outside', {1: true, 8: true}, 'tcloaded', false);
-  f.flush();
-  assert.deepEqual(f.requests, []);
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.baiduEnabled(), false);
-  for (const entry of f.window.googlefc.callbackQueue) Object.values(entry)[0]();
-  assert.equal(f.registrations(), 1);
-});
+const gaURL = 'https://www.googletagmanager.com/gtag/js?id=' + gaID;
+const baiduURL = 'https://hm.baidu.com/hm.js?' + baiduID;
+const granted = {1: true, 8: true};
+const denied = {1: false, 8: false};
+const key = 'swq.baiduAnalyticsRefused';
+const stop = ['_setAutoTracking', false];
+const resume = [['_trackPageDuration'], ['_setAutoTracking', true]];
 
-test('Basic Consent Mode waits for the official readiness callback', () => {
-  const f = fixture({ready: false});
-  f.mode(1, 'granted');
-  f.decide('grant-before-ready', {1: false, 8: false});
-  f.flush();
-  assert.deepEqual(f.requests, []);
-  f.modeReady();
-  f.flush();
-  assert.deepEqual(f.requests, ['https://www.googletagmanager.com/gtag/js?id=' + gaID]);
-});
+function commands(f) {
+  return Array.from(f.window._hmt, cmd => Array.from(cmd));
+}
 
-test('approved regional policy enables only GA4 when the CMP is not applicable', () => {
-  const f = fixture({ready: false});
-  f.decide('', {}, null, false);
-  f.flush();
-  assert.deepEqual(f.requests, []);
-  f.modeReady();
-  assert.deepEqual(f.requests, ['https://www.googletagmanager.com/gtag/js?id=' + gaID]);
-  assert.deepEqual(Array.from(f.window.dataLayer, args => args[0]), ['consent', 'consent', 'js', 'config']);
-  assert.equal(f.window.dataLayer[1][2].analytics_storage, 'granted');
-  assert.equal(f.window.dataLayer.some(args => args[0] === 'consent' && args[1] === 'update'), false);
-  assert.equal(f.baiduEnabled(), false);
-  // An applicable CMP decision takes precedence over the regional default.
-  f.decide('pending', {}, 'cmpuishown');
-  f.mode(2, 'denied');
-  f.decide('declined', {});
-  f.flush();
-  f.mode(3);
-  f.decide('', {}, 'tcloaded', false);
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.requests.length, 1);
-});
-
-test('unknown, unconfigured, malformed and forced message states stay blocked', () => {
-  for (const status of [0, 2, 4, undefined, 99]) {
-    const f = fixture();
-    f.mode(status);
-    f.decide('', {}, 'tcloaded', false);
-    f.flush();
-    assert.deepEqual(f.requests, []);
-    assert.equal(f.googleEnabled(), false);
+test('Google regional defaults precede config, even without a CMP response', () => {
+  const {window, requests} = fixture();
+  assert.deepEqual(requests, [gaURL, baiduURL]);
+  const commands = Array.from(window.dataLayer, args => Array.from(args));
+  assert.deepEqual(commands.map(args => args[0]), ['consent', 'js', 'config']);
+  assert.equal(commands[0][1], 'default');
+  const defaults = commands[0][2];
+  assert.equal(defaults.region.slice().sort().join(' '),
+    'AT BE BG CH CY CZ DE DK EE ES FI FR GB GR HR HU IE IS IT LI LT LU LV MT NL NO PL PT RO SE SI SK');
+  for (const key of ['ad_storage', 'ad_user_data', 'ad_personalization', 'analytics_storage']) {
+    assert.equal(defaults[key], 'denied');
   }
-  const forced = fixture({search: '?fc=alwaysshow&fctype=gdpr'});
-  forced.decide('', {}, 'tcloaded', false);
-  forced.flush();
-  assert.deepEqual(forced.requests, []);
-  forced.mode(1, 'granted');
-  forced.decide('grant-after-forced-message', {1: false, 8: false});
-  forced.flush();
-  assert.equal(forced.googleEnabled(), true);
+  assert.equal(commands[2][1], gaID);
+  assert.equal(commands[2][2].allow_google_signals, false);
+  assert.equal(commands[2][2].allow_ad_personalization_signals, false);
+  assert.equal(window['ga-disable-' + gaID], undefined);
+  assert.equal(window._hmt.length, 0);
 });
 
-test('reviewed privacy control opens the existing CMP and pauses measurement', () => {
-  const f = fixture({privacy: true});
-  f.domReady();
-  assert.equal(f.privacyButton.hidden, true);
-  f.decide('', {}, null, false);
-  assert.equal(f.privacyButton.hidden, true);
-  const applicable = fixture({privacy: true});
-  applicable.mode(1, 'granted');
-  applicable.decide('grant', {1: true, 8: true});
-  applicable.domReady();
-  assert.equal(applicable.privacyButton.hidden, false);
-  assert.equal(applicable.googleEnabled(), true);
-  assert.equal(applicable.baiduEnabled(), true);
-  assert.equal(applicable.clickPrivacy(), true);
-  assert.equal(applicable.revocations(), 1);
-  assert.equal(applicable.googleEnabled(), false);
-  assert.equal(applicable.baiduEnabled(), false);
-  applicable.mode(2, 'denied');
-  applicable.decide('reject', {1: false, 8: false});
-  applicable.flush();
-  assert.equal(applicable.privacyButton.hidden, false);
-  assert.equal(applicable.googleEnabled(), false);
-  assert.equal(applicable.baiduEnabled(), false);
-});
-
-test('publisher authorization and Google analytics authorization are independent', () => {
-  const ga = fixture();
-  ga.mode(1, 'granted');
-  ga.decide('google-only', {1: false, 8: true});
-  ga.flush();
-  assert.deepEqual(ga.requests, ['https://www.googletagmanager.com/gtag/js?id=' + gaID]);
-  assert.equal(ga.googleEnabled(), true);
-  assert.equal(ga.baiduEnabled(), false);
-  const config = ga.window.dataLayer.find(args => args[0] === 'config');
-  assert.equal(config[2].allow_google_signals, false);
-  assert.equal(config[2].allow_ad_personalization_signals, false);
-  const baidu = fixture();
-  baidu.mode(2, 'denied');
-  baidu.decide('publisher-only', {1: true, 8: true});
-  baidu.flush();
-  assert.deepEqual(baidu.requests, ['https://hm.baidu.com/hm.js?' + baiduID]);
-  assert.equal(baidu.googleEnabled(), false);
-  assert.equal(baidu.baiduEnabled(), true);
-});
-
-test('wait for actual Google update; hold during withdrawal; no duplicate loaders', () => {
+test('Delayed, failed, non-applicable and unconfigured signals leave the default alone', () => {
   const f = fixture();
-  f.decide('allow', {1: true, 8: true});
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.baiduEnabled(), true);
-  f.mode(1, 'granted');
-  f.flush();
-  assert.equal(f.googleEnabled(), true);
-  assert.equal(f.requests.length, 2);
-  f.decide('allow', {1: true, 8: true}, 'cmpuishown');
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.baiduEnabled(), false);
-  f.decide('reject', {1: false, 8: false});
-  // The last Google update can still reflect the previous grant.
-  assert.equal(f.googleEnabled(), false);
-  f.mode(2, 'denied');
-  f.flush();
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.baiduEnabled(), false);
-  f.mode(1, 'granted');
-  f.decide('grant-again', {1: true, 8: true});
-  f.flush();
-  assert.equal(f.googleEnabled(), true);
-  assert.equal(f.baiduEnabled(), true);
-  assert.equal(f.requests.length, 2);
-  assert.equal(f.window.dataLayer.filter(args => args[0] === 'config').length, 1);
-});
-
-
-test('withdrawal keeps a stale tcloaded grant blocked until a new completed choice', () => {
-  const f = fixture({privacy: true});
-  f.mode(1, 'granted');
-  f.decide('old-grant', {1: true, 8: true});
-  assert.equal(f.clickPrivacy(), true);
-  f.decide('old-grant', {1: true, 8: true}, 'tcloaded');
-  f.flush();
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.baiduEnabled(), false);
-  f.mode(1, 'granted');
-  f.decide('new-grant', {1: true, 8: true});
-  f.flush();
-  assert.equal(f.googleEnabled(), true);
-  assert.equal(f.baiduEnabled(), true);
-  assert.equal(f.requests.length, 2);
-});
-
-test('repeated snippet and unchanged decisions do not reinitialize services or toggle Baidu', () => {
-  const f = fixture();
-  f.mode(1, 'granted');
-  f.decide('grant', {1: true, 8: true});
-  const count = f.window._hmt.length;
-  f.decide('grant', {1: true, 8: true}, 'tcloaded');
-  f.executeAgain();
-  assert.equal(f.requests.length, 2);
-  assert.equal(f.registrations(), 1);
-  assert.equal(f.window.dataLayer.filter(args => args[0] === 'config').length, 1);
-  assert.equal(f.window._hmt.length, count);
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+  f.ready();
+  f.window.gtag('consent', 'update', {analytics_storage: 'denied'});
+  f.choice(denied, 'tcloaded', {gdprApplies: false});
+  f.choice(denied, 'cmpuishown');
+  f.choice(denied, 'tcloaded', {cmpStatus: 'loading'});
+  f.choice(denied, 'useractioncomplete', {tcString: 'mock.IAAAAAAAAAA'});
+  f.choice({1: false});
+  f.choice({8: false});
+  f.choice({});
   f.fail();
-  assert.equal(f.googleEnabled(), false);
-  assert.equal(f.baiduEnabled(), false);
+  assert.equal(f.window._hmt.length, 0);
+  assert.equal(f.saved.size, 0);
+  assert.equal(f.window.dataLayer.length, 4);
 });
 
-test('footer entry falls back to the policy when the CMP is not applicable', () => {
-  const f = fixture({privacy: true});
-  f.decide('', {}, 'tcloaded', false);
-  assert.equal(f.privacyButton.hidden, true);
-  assert.equal(f.clickPrivacy(), false);
-  assert.equal(f.revocations(), 0);
+test('A saved refusal precedes the loader and survives transient failure until a new choice', () => {
+  const first = fixture();
+  first.ready();
+  first.choice(denied);
+  const next = fixture({saved: first.saved});
+  assert.deepEqual(next.requests, [gaURL]);
+  next.ready();
+  next.fail();
+  next.choice(granted, 'cmpuishown');
+  next.choice(denied, 'tcloaded');
+  next.window.gtag('consent', 'update', {analytics_storage: 'granted'});
+  assert.deepEqual(next.requests, [gaURL]);
+  assert.equal(next.window._hmt, undefined);
+  next.choice(granted);
+  next.choice(granted);
+  next.fail();
+  next.choice(denied, 'cmpuishown');
+  assert.deepEqual(next.requests, [gaURL, baiduURL]);
+  assert.equal(next.window._hmt.length, 0);
+  assert.equal(first.saved.get(key), '0');
+});
+
+test('Without a marker, only a synchronous CMP refusal can preempt the first request', () => {
+  assert.deepEqual(fixture({synchronous: denied}).requests, [gaURL]);
+  for (const storageBlocked of [false, true]) {
+    const f = fixture({storageBlocked});
+    assert.deepEqual(f.requests, [gaURL, baiduURL]);
+    f.ready();
+    f.choice(denied, 'tcloaded');
+    assert.deepEqual(commands(f), [stop]);
+    assert.deepEqual(fixture({saved: f.saved}).requests, storageBlocked ? [gaURL, baiduURL] : [gaURL]);
+  }
+});
+
+test('Clearing either choice restores defaults without writing Google consent', () => {
+  for (const prior of [denied, granted]) {
+    const f = fixture();
+    f.ready();
+    f.window.googlefc.showRevocationMessage = () => {
+      assert.equal(f.saved.size, prior === denied ? 1 : 0);
+      f.choice(prior, 'cmpuishown');
+    };
+    f.choice(prior, 'tcloaded');
+    assert.equal(f.button.hidden, false);
+    f.button.onclick();
+    assert.equal(f.saved.get(key), '0');
+    assert.deepEqual(commands(f), prior === denied ? [stop, ...resume] : []);
+    assert.equal(f.window.dataLayer.length, 3);
+    assert.deepEqual(fixture({saved: f.saved}).requests, [gaURL, baiduURL]);
+  }
+});
+
+test('Both storage and content measurement choices matter, even with storage unavailable', () => {
+  const f = fixture({storageBlocked: true});
+  f.ready();
+  f.choice({1: true, 8: false});
+  f.choice(denied);
+  f.fail();
+  f.choice(granted);
+  f.choice({1: false, 8: true});
+  f.choice(granted);
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+  assert.deepEqual(commands(f), [stop, ...resume, stop, ...resume]);
+});
+
+for (const loaded of [false, true]) {
+  test('Losing storage cannot lift a refusal, loaded=' + loaded, () => {
+    for (const removed of [key, null]) {
+      const f = fixture({saved: loaded ? new Map() : new Map([[key, '1']])});
+      f.ready();
+      f.choice(denied, loaded ? 'useractioncomplete' : 'tcloaded');
+      const storageArea = f.window.localStorage;
+      f.handlers.storage({storageArea: {}, key, newValue: '0'});
+      f.handlers.storage({storageArea, key: 'unrelated', newValue: null});
+      f.saved.clear();
+      f.handlers.storage({storageArea, key: removed, newValue: null});
+      assert.deepEqual(fixture({saved: f.saved}).requests, [gaURL]);
+      f.handlers.storage({storageArea, key, newValue: '0'}); // stale queued reset
+      f.handlers.storage({storageArea, key, newValue: 'unknown'});
+      f.fail();
+      f.choice(granted, 'cmpuishown');
+      f.choice(granted, 'tcloaded');
+      if (loaded) assert.deepEqual(commands(f), [stop]);
+      else assert.deepEqual(f.requests, [gaURL]);
+      f.choice(granted);
+      assert.deepEqual(f.requests, [gaURL, baiduURL]);
+      assert.deepEqual(commands(f), loaded ? [stop, ...resume] : []);
+    }
+  });
+}
+
+test('Another tab can reset, refuse and reselect despite late CMP snapshots', () => {
+  const f = fixture({saved: new Map([[key, '1']])});
+  f.ready();
+  const storageArea = f.window.localStorage;
+  function update(newValue) {
+    storageArea.setItem(key, newValue);
+    f.handlers.storage({storageArea, key, newValue});
+  }
+  update('0');
+  f.choice(denied, 'tcloaded');
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+  assert.equal(f.window._hmt.length, 0);
+  update('1');
+  f.choice(granted, 'tcloaded');
+  f.choice(granted, 'useractioncomplete', {gdprApplies: false});
+  f.choice(granted, 'useractioncomplete', {tcString: ''});
+  f.fail();
+  assert.deepEqual(commands(f), [stop]);
+  update('0');
+  assert.deepEqual(commands(f), [stop, ...resume]);
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+});
+
+test('A failed revocation call does not clear a refusal', () => {
+  const f = fixture({saved: new Map([[key, '1']])});
+  f.ready();
+  f.window.googlefc.showRevocationMessage = () => { throw new Error('CMP failed'); };
+  f.choice(denied, 'tcloaded');
+  assert.equal(f.button.onclick(), undefined);
+  assert.equal(f.saved.get(key), '1');
+  assert.deepEqual(f.requests, [gaURL]);
+});
+
+test('Declining only ads is not an analytics refusal', () => {
+  const f = fixture();
+  f.ready();
+  f.choice({...granted, 3: false, 4: false}, 'useractioncomplete',
+    {purpose: {consents: denied}});
+  assert.equal(f.window._hmt.length, 0);
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+});
+
+test('Missing provider IDs never suppress the other provider or the CMP', () => {
+  for (const [ids, url] of [[{ga: ''}, baiduURL], [{baidu: ''}, gaURL]]) {
+    const f = fixture(ids);
+    f.ready();
+    f.choice(granted);
+    assert.deepEqual(f.requests, [url]);
+    assert.equal(f.window.dataLayer[0][1], 'default');
+  }
+});
+
+test('Storage write failure, invalid PublisherTC and ordinary footer navigation', () => {
+  const f = fixture();
+  f.ready();
+  f.choice(denied, 'useractioncomplete', {tcString: 'mock.YAAAAAAAA'});
+  f.choice(denied, 'useractioncomplete', {tcString: 'mock.cCAAAAAAAA'});
+  f.choice(denied, 'useractioncomplete', {tcString: 'mock.YAAAAAAA__'});
+  f.choice(denied, 'useractioncomplete', {tcString: 'mock.YAAAAAAAAA.YAAAAAAAAA'});
+  f.choice(denied, 'useractioncomplete', {tcString: null});
+  assert.deepEqual(commands(f), []);
+  f.window.localStorage.setItem = () => { throw new Error('quota'); };
+  f.choice(denied);
+  f.choice(granted, 'tcloaded');
+  assert.deepEqual(commands(f), [stop]);
+  assert.equal(f.button.onclick(), undefined);
+  assert.deepEqual(commands(f), [stop]);
+  f.window.googlefc.showRevocationMessage = () => {};
+  assert.equal(f.button.onclick(), true);
+  assert.deepEqual(commands(f), [stop, ...resume]);
+});
+
+test('A complete minimum-length PublisherTC is sufficient for a refusal', () => {
+  const f = fixture();
+  f.ready();
+  f.choice(denied, 'useractioncomplete', {tcString: 'mock.YAAAAAAAAA'});
+  assert.deepEqual(commands(f), [stop]);
+});
+
+test('Stale refusal arrives before the other tab storage event', () => {
+  const f = fixture({saved: new Map([[key, '1']])});
+  f.ready();
+  f.saved.set(key, '0');
+  f.choice(denied, 'tcloaded');
+  assert.equal(f.saved.get(key), '0');
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+});
+
+test('Synthetic click cannot clear a refusal or intercept the policy link', () => {
+  const f = fixture({saved: new Map([[key, '1']])});
+  f.ready();
+  f.choice(denied);
+  let calls = 0;
+  f.window.googlefc.showRevocationMessage = () => { calls++; };
+  assert.equal(f.button.onclick(false), undefined);
+  assert.equal(calls, 0);
+  assert.equal(f.saved.get(key), '1');
+  assert.deepEqual(f.requests, [gaURL]);
+  assert.equal(f.button.onclick(true), true);
+  assert.equal(calls, 1);
+  assert.deepEqual(f.requests, [gaURL, baiduURL]);
+});
+
+test('Contradictory, repeated, truncated or malformed PublisherTC never lifts refusal', () => {
+  const f = fixture({saved: new Map([[key, '1']])});
+  f.ready();
+  for (const tcString of ['mock.YAAAAAAAAAA', 'mock.cCAAAAAAAAA.cCAAAAAAAAA',
+    'mock.cCAAAAAAAB', 'mock.cCAAAAAAAA_', 'mock.cCAAAAAAAAAA1',
+    'mock.cCAAAAAAA_', 'mock.cCAAAAAAAA!', '.cCAAAAAAAAA', 'mock.Y123456789012345678901']) {
+    f.choice(granted, 'useractioncomplete', {tcString});
+  }
+  f.choice({1: true});
+  f.choice({8: true});
+  f.choice({1: true, 8: 1});
+  assert.equal(f.saved.get(key), '1');
+  assert.deepEqual(f.requests, [gaURL]);
+  f.choice(granted, 'useractioncomplete', {tcString: 'mock.IAAAAAAAAAA.cCAAAAAAAAA'});
+  assert.equal(f.saved.get(key), '0');
+});
+
+test('A valid publisher segment with custom purposes and nonzero LI is recognized', () => {
+  const f = fixture();
+  f.ready();
+  // Two custom purposes, four custom bits, and a nonzero LI bit.
+  const segment = Buffer.from([0x60, 0x20, 0, 0x10, 0, 0, 1, 0x50]).toString('base64url');
+  f.choice({1: false, 8: true}, 'useractioncomplete', {tcString: 'mock.' + segment});
+  assert.equal(f.saved.get(key), '1');
+  assert.deepEqual(commands(f), [stop]);
 });

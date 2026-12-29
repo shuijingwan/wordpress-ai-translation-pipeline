@@ -1,246 +1,250 @@
 <?php
-/** Apply or restore the reviewed site privacy configuration through native WP APIs. */
+/** P8 maintenance only. The first-install manifest and its rollback format are rejected. */
 if ( ! defined( 'WP_CLI' ) || ! WP_CLI || ! current_user_can( 'manage_options' ) || ! current_user_can( 'unfiltered_html' ) ) {
 	throw new RuntimeException( 'Use an authorized WordPress administrator WP-CLI context.' );
+}
+
+function swq_privacy_require( bool $condition, string $message ): void {
+	if ( ! $condition ) { throw new RuntimeException( $message ); }
 }
 
 $mode = $args[0] ?? '';
 $manifest_path = $args[1] ?? '';
 $backup_path = $args[2] ?? '';
-$manifest = json_decode( file_get_contents( $manifest_path ), true, 512, JSON_THROW_ON_ERROR );
 $asset_dir = dirname( __DIR__ ) . '/site-privacy';
 $production = ABSPATH === '/data/wwwroot/www.shuijingwanwq.com/';
-$fixture = wp_get_environment_type() === 'local' && DB_HOST === '127.0.0.1:32788' && is_file( ABSPATH . '.swq-p0-test-fixture' );
-if ( ! in_array( $mode, [ 'backup', 'apply', 'restore' ], true ) ||
-	! ( $production && $manifest['scope'] === 'production' || $fixture && $manifest['scope'] === 'fixture' ) ||
-	! is_dir( dirname( $backup_path ) ) || ( fileperms( dirname( $backup_path ) ) & 0777 ) !== 0700 ) {
-	throw new RuntimeException( 'Invalid target, scope, operation or private backup directory.' );
+$fixture = wp_get_environment_type() === 'local' && DB_HOST === '127.0.0.1:32788' && DB_NAME === 'swq_p8_20261226' && is_file( ABSPATH . '.swq-p0-test-fixture' );
+swq_privacy_require( in_array( $mode, [ 'backup', 'apply', 'verify', 'restore' ], true ) && count( $args ) === ( 'backup' === $mode ? 3 : 4 ), 'Expected mode, manifest, private backup and (except for backup) independently recorded backup SHA-256.' );
+swq_privacy_require( ( $production || $fixture ) && is_file( $manifest_path ) && ! is_link( $manifest_path ), 'Invalid target or manifest.' );
+$manifest_sha = hash_file( 'sha256', $manifest_path );
+if ( $production ) {
+	swq_privacy_require( realpath( $manifest_path ) === realpath( $asset_dir . '/production-manifest.json' ) &&
+		$manifest_sha === '98cc49f9602445c3184e6536617e6a33c857a855cfa27117118d1d7a0722dac1', 'Production requires the reviewed maintenance manifest.' );
 }
-if ( $production && realpath( $manifest_path ) !== realpath( $asset_dir . '/production-manifest.json' ) ) {
-	throw new RuntimeException( 'Production requires the approved manifest.' );
+$manifest = json_decode( file_get_contents( $manifest_path ), true, 512, JSON_THROW_ON_ERROR );
+swq_privacy_require( ( $manifest['schema'] ?? '' ) === 'p8-maintenance-20261227-priority9' && $manifest['scope'] === ( $production ? 'production' : 'fixture' ), 'First installation, old backup or wrong scope.' );
+$ids = $production ? [
+	'snippets' => [ 'controller' => 17917, 'duplicate' => 17860, 'advertising' => 18205, 'shared' => 19367, 'cta' => 17941 ],
+	'policies' => [ 'zh' => 8034, 'en' => 20110, 'ja' => 28423 ],
+	'menus' => [ 'zh' => 17749, 'en' => 17750, 'ja' => 28426 ],
+] : [
+	'snippets' => [ 'controller' => 13, 'duplicate' => 14, 'advertising' => 15, 'shared' => 41 ],
+	'policies' => [ 'zh' => 17, 'en' => 20, 'ja' => 23 ],
+	'menus' => [ 'zh' => 18, 'en' => 21, 'ja' => 24 ],
+];
+foreach ( $ids as $kind => $expected ) {
+	swq_privacy_require( array_map( static fn( $entry ) => $entry['id'], $manifest[$kind] ) === $expected, 'Unexpected object scope: ' . $kind );
 }
+$controller = $manifest['snippets']['controller'];
+swq_privacy_require( $controller['priority'] === 10 && $controller['candidate_priority'] === 9 &&
+	$manifest['snippets']['advertising']['priority'] === 10, 'Only priority 10 to 9 is authorized.' );
+$dir = dirname( $backup_path );
+swq_privacy_require( realpath( $dir ) === $dir && ( fileperms( $dir ) & 0777 ) === 0700 && ! is_link( $backup_path ) &&
+	! str_starts_with( $dir . '/', ABSPATH ) && ( ! $production || str_starts_with( $dir, '/data/swq-wordpress-p8-priority9-' ) ), 'Private absolute backup path outside the web root required.' );
 add_filter( 'pre_http_request', static fn() => new WP_Error( 'swq_privacy_config_no_external_http' ), PHP_INT_MAX );
 
-function swq_privacy_require( bool $condition, string $message ): void {
-	if ( ! $condition ) {
-		throw new RuntimeException( $message );
-	}
-}
-
-function swq_privacy_group( int $id ): array {
-	$group = pll_get_post_translations( $id );
-	ksort( $group );
-	return $group;
-}
-
-function swq_privacy_post_snapshot( int $id ): array {
-	$post = get_post( $id, ARRAY_A );
-	swq_privacy_require( is_array( $post ), 'Missing object ' . $id );
-	return [ 'post' => $post, 'meta' => get_post_meta( $id ) ];
-}
-
 function swq_privacy_snapshot( array $manifest ): array {
-	$snapshot = [ 'privacy_page_id' => (int) get_option( 'wp_page_for_privacy_policy' ) ];
-	foreach ( $manifest['snippets'] as $role => $entry ) {
-		$id = $entry['id'];
-		$snippet = new WPCode_Snippet( $id );
-		$snapshot['snippets'][ $role ] = swq_privacy_post_snapshot( $id ) + [ 'config' => $snippet->get_data_for_caching(), 'active' => $snippet->is_active() ];
+	global $wpdb;
+	// Read the authoritative rows each time, including on restore. Cached metadata may be stale on another Host.
+	$option = static function ( string $name ) use ( $wpdb ) {
+		$value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name ) );
+		swq_privacy_require( null !== $value, 'Missing option ' . $name );
+		return maybe_unserialize( $value );
+	};
+	$pll = $option( 'polylang' );
+	swq_privacy_require( (int) $pll['force_lang'] === 3 && $pll['domains'] == $manifest['domains'] && $pll['default_lang'] === 'zh', 'Language domain drift.' );
+	$snapshot = [ 'privacy_page_id' => (int) $option( 'wp_page_for_privacy_policy' ), 'domains' => $pll['domains'], 'cache' => $option( 'wpcode_snippets' ) ];
+	$active = [];
+	foreach ( $snapshot['cache'] as $location => $entries ) {
+		foreach ( $entries as $entry ) {
+			swq_privacy_require( ! isset( $active[$entry['id']] ), 'Duplicate cached snippet.' );
+			$active[$entry['id']] = $entry;
+		}
 	}
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		$id = $entry['id'];
-		$snapshot['policies'][ $lang ] = swq_privacy_post_snapshot( $id ) + [
-			'language' => pll_get_post_language( $id ), 'translations' => swq_privacy_group( $id ), 'url' => get_permalink( $id ),
-			'translation_term_ids' => wp_get_object_terms( $id, 'post_translations', [ 'fields' => 'ids' ] ),
-		];
-		$snapshot['menus'][ $lang ] = swq_privacy_post_snapshot( $manifest['menus'][ $lang ]['id'] );
+	foreach ( [ 'snippets', 'policies', 'menus' ] as $kind ) {
+		foreach ( $manifest[$kind] as $role => $entry ) {
+			$id = $entry['id'];
+			$post = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->posts} WHERE ID=%d", $id ), ARRAY_A );
+			swq_privacy_require( $post && $post['post_type'] === [ 'snippets'=>'wpcode', 'policies'=>'page', 'menus'=>'wp_navigation' ][$kind] &&
+				$post['post_status'] === $entry['status'] && $post['post_title'] === $entry['title'] &&
+				$post['post_name'] === ( $entry['slug'] ?? $post['post_name'] ), 'Object identity changed: ' . $id );
+			$meta = $wpdb->get_results( $wpdb->prepare( "SELECT meta_id,meta_key,meta_value FROM {$wpdb->postmeta} WHERE post_id=%d ORDER BY meta_id", $id ), ARRAY_A );
+			$terms = $wpdb->get_results( $wpdb->prepare( "SELECT t.slug,tt.taxonomy,tt.term_taxonomy_id,tt.description,r.term_order FROM {$wpdb->term_relationships} r JOIN {$wpdb->term_taxonomy} tt USING(term_taxonomy_id) JOIN {$wpdb->terms} t USING(term_id) WHERE r.object_id=%d ORDER BY tt.term_taxonomy_id", $id ), ARRAY_A );
+			swq_privacy_require( ! $wpdb->last_error && get_post_field( 'post_content', $id, 'raw' ) === $post['post_content'], 'Object read or cache mismatch: ' . $id );
+			$item = compact( 'post', 'meta', 'terms' );
+			if ( 'snippets' === $kind ) {
+				$snippet = new WPCode_Snippet( $id );
+				$cfg = $snippet->get_data_for_caching();
+				$enabled = 'duplicate' !== $role;
+				$priority = $cfg['priority'];
+				$allowed = 'controller' === $role ? [ 10, 9 ] : [ $entry['priority'] ];
+				if ( 'controller' === $role ) {
+					$rows = array_values( array_filter( $meta, static fn( $row ) => $row['meta_key'] === '_wpcode_priority' ) );
+					swq_privacy_require( count( $rows ) === 1 && $rows[0]['meta_value'] === (string) $priority, 'Priority metadata drift: ' . $id );
+				}
+				swq_privacy_require( $snippet->is_active() === $enabled && isset( $active[$id] ) === $enabled &&
+					$cfg['code'] === $post['post_content'] && $cfg['auto_insert'] && ! $cfg['use_rules'] &&
+					$cfg['code_type'] === $entry['code_type'] && $cfg['location'] === $entry['location'] &&
+					in_array( $priority, $allowed, true ) && hash( 'sha256', wp_json_encode( $cfg['rules'] ) ) === $entry['rules_sha256'], 'WPCode configuration drift: ' . $id );
+				if ( $enabled ) {
+					swq_privacy_require( $active[$id]['code'] === $cfg['code'] && $active[$id]['location'] === $cfg['location'] &&
+						$active[$id]['title'] === $cfg['title'] && $active[$id]['code_type'] === $cfg['code_type'] &&
+						$active[$id]['rules'] === $cfg['rules'] && $active[$id]['use_rules'] === $cfg['use_rules'] &&
+						$active[$id]['priority'] === $priority && $active[$id]['auto_insert'], 'Stale or conflicting active configuration: ' . $id );
+				}
+				$item['config'] = $cfg;
+			} elseif ( 'policies' === $kind ) {
+				$group = $manifest['original_groups'][0];
+				$links = array_values( array_filter( $terms, static fn( $term ) => $term['taxonomy'] === 'post_translations' ) );
+				swq_privacy_require( pll_get_post_language( $id ) === $role && pll_get_post_translations( $id ) == $group &&
+					count( $links ) === 1 && maybe_unserialize( $links[0]['description'] ) == $group &&
+					$links[0]['slug'] === ( $manifest['translation_slug'] ?? $links[0]['slug'] ) &&
+					rawurldecode( get_permalink( $id ) ) === rawurldecode( $entry['url'] ), 'Policy relation or URL drift: ' . $id );
+			}
+			$sha = hash( 'sha256', $post['post_content'] );
+			swq_privacy_require( in_array( $sha, [ $entry['sha256'], $entry['candidate_sha256'] ?? $entry['sha256'] ], true ), 'Unexpected content: ' . $id );
+			$snapshot[$kind][$role] = $item;
+		}
 	}
+	swq_privacy_require( $snapshot['privacy_page_id'] === $manifest['policies']['zh']['id'], 'Privacy page changed.' );
+	// WPCode keeps the database order and sorts a fresh cache reader by priority.
+	$header = $snapshot['cache']['site_wide_header'] ?? [];
+	$controller_id = $manifest['snippets']['controller']['id'];
+	$ad_id = $manifest['snippets']['advertising']['id'];
+	swq_privacy_require( array_column( $header, 'id' ) === [ $ad_id, $controller_id ] &&
+		get_option( 'wpcode_snippets' ) === $snapshot['cache'], 'WPCode cache order or storage drift.' );
+	$loaded = ( new WPCode_Snippet_Cache() )->get_cached_snippets()['site_wide_header'] ?? [];
+	$ordered = array_map( static fn( $snippet ) => $snippet->get_id(), $loaded );
+	$expected = $active[$controller_id]['priority'] === 9 ? [ $controller_id, $ad_id ] : [ $ad_id, $controller_id ];
+	swq_privacy_require( $ordered === $expected, 'WPCode sorted header drift.' );
+	$snapshot['header_order'] = $ordered;
 	return $snapshot;
 }
 
-function swq_privacy_check_baseline( array $manifest, array $snapshot ): void {
-	swq_privacy_require( $snapshot['privacy_page_id'] === $manifest['policies']['zh']['id'], 'Configured privacy policy page differs.' );
-	foreach ( $manifest['snippets'] as $role => $entry ) {
-		$current = $snapshot['snippets'][ $role ];
-		$cfg = $current['config'];
-		swq_privacy_require( $current['post']['post_type'] === 'wpcode' && $current['active'] && $cfg['auto_insert'] && ! $cfg['use_rules'] &&
-			$cfg['title'] === $entry['title'] && $cfg['code_type'] === $entry['code_type'] && $cfg['location'] === $entry['location'] &&
-			(int) $cfg['priority'] === $entry['priority'] && hash( 'sha256', wp_json_encode( $cfg['rules'] ) ) === $entry['rules_sha256'] &&
-			hash( 'sha256', $cfg['code'] ) === $entry['sha256'], 'WPCode baseline differs: ' . $role );
+// Preserve the raw cache order and priority row identity. Only the approved
+// priority value, its derived output order and the four payloads may vary.
+function swq_privacy_protected( array $state ): array {
+	foreach ( [ 'snippets', 'policies' ] as $kind ) {
+		foreach ( $state[$kind] as $key => &$item ) {
+			if ( 'snippets' === $kind && 'controller' !== $key ) { continue; }
+			unset( $item['post']['post_content'], $item['post']['post_modified'], $item['post']['post_modified_gmt'], $item['config']['code'], $item['config']['modified'] );
+		}
+		unset( $item );
 	}
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		$current = $snapshot['policies'][ $lang ];
-		$post = $current['post'];
-		swq_privacy_require( $post['post_type'] === 'page' && $post['post_status'] === 'publish' && $post['post_title'] === $entry['title'] &&
-			$post['post_name'] === $entry['slug'] && $current['language'] === $lang && rawurldecode( $entry['url'] ) === rawurldecode( $current['url'] ) &&
-			hash( 'sha256', $post['post_content'] ) === $entry['sha256'], 'Policy identity differs: ' . $lang );
-		foreach ( $manifest['original_groups'] as $group ) {
-			if ( isset( $group[ $lang ] ) ) {
-				ksort( $group );
-				swq_privacy_require( $current['translations'] === $group, 'Policy translation group differs: ' . $lang );
+	unset( $state['header_order'], $state['snippets']['controller']['config']['priority'] );
+	foreach ( $state['snippets']['controller']['meta'] as &$row ) {
+		if ( $row['meta_key'] === '_wpcode_priority' ) { unset( $row['meta_value'] ); }
+	}
+	unset( $row );
+	foreach ( $state['cache'] as &$entries ) {
+		foreach ( $entries as &$entry ) {
+			if ( $entry['id'] === $state['snippets']['controller']['config']['id'] ) { unset( $entry['code'], $entry['modified'], $entry['priority'] ); }
+		}
+		unset( $entry );
+	}
+	unset( $entries );
+	return $state;
+}
+
+function swq_privacy_bodies( array $state ): array {
+	$bodies = [ 'controller' => $state['snippets']['controller']['post']['post_content'] ];
+	foreach ( $state['policies'] as $lang => $item ) { $bodies[$lang] = $item['post']['post_content']; }
+	return $bodies;
+}
+
+$targets = [ 'controller' => $manifest['snippets']['controller'] ] + $manifest['policies'];
+$candidate = [];
+foreach ( $targets as $key => $entry ) {
+	$file = $asset_dir . '/' . $entry['file'];
+	swq_privacy_require( is_file( $file ) && ! is_link( $file ) && hash_file( 'sha256', $file ) === $entry['candidate_sha256'], 'Candidate hash mismatch: ' . $key );
+	$candidate[$key] = file_get_contents( $file );
+}
+global $wpdb;
+$lock = 'swq_p8_' . substr( hash( 'sha256', DB_NAME . $wpdb->prefix ), 0, 48 );
+swq_privacy_require( '1' === (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s,0)', $lock ) ), 'Another P8 maintenance session is active.' );
+try {
+	$current = swq_privacy_snapshot( $manifest );
+	$now = swq_privacy_bodies( $current );
+	if ( 'backup' === $mode ) {
+		swq_privacy_require( $current['snippets']['controller']['config']['priority'] === 10, 'Expected installed priority 10.' );
+		foreach ( $targets as $key => $entry ) {
+			swq_privacy_require( hash( 'sha256', $now[$key] ) === $entry['sha256'], 'Expected installed P8 baseline: ' . $key );
+		}
+		$payload = wp_json_encode( [ 'schema'=>$manifest['schema'], 'manifest_sha256'=>$manifest_sha, 'site'=>ABSPATH, 'before'=>$current, 'candidate'=>$candidate ], JSON_THROW_ON_ERROR );
+		$previous = umask( 0077 );
+		try { $handle = fopen( $backup_path, 'xb' ); } finally { umask( $previous ); }
+		swq_privacy_require( $handle && fwrite( $handle, $payload ) === strlen( $payload ) && fflush( $handle ) && fclose( $handle ) &&
+			hash_file( 'sha256', $backup_path ) === hash( 'sha256', $payload ), 'Backup already exists or failed; preserve evidence.' );
+		echo wp_json_encode( [ 'mode'=>$mode, 'backup_sha256'=>hash( 'sha256', $payload ) ] ), "\n";
+		return;
+	}
+	swq_privacy_require( is_file( $backup_path ) && ( fileperms( $backup_path ) & 0777 ) === 0600 &&
+		hash_equals( $args[3], hash_file( 'sha256', $backup_path ) ), 'Backup digest or permission mismatch.' );
+	$backup = json_decode( file_get_contents( $backup_path ), true, 512, JSON_THROW_ON_ERROR );
+	swq_privacy_require( ( $backup['schema'] ?? '' ) === $manifest['schema'] && $backup['site'] === ABSPATH && $backup['manifest_sha256'] === $manifest_sha &&
+		$backup['candidate'] === $candidate, 'Backup belongs to another site, installation or candidate.' );
+	$before = $backup['before'];
+	$original = swq_privacy_bodies( $before );
+	foreach ( $targets as $key => $entry ) {
+		swq_privacy_require( hash( 'sha256', $original[$key] ) === $entry['sha256'], 'Invalid recovery evidence: ' . $key );
+	}
+	swq_privacy_require( $before['snippets']['controller']['config']['priority'] === 10 &&
+		$before['header_order'] === [ $manifest['snippets']['advertising']['id'], $controller['id'] ] &&
+		array_column( $before['cache']['site_wide_header'], 'priority' ) === [ 10, 10 ], 'Invalid recovery priority or original order.' );
+	$protected = swq_privacy_protected( $before );
+	swq_privacy_require( swq_privacy_protected( $current ) === $protected, 'Protected metadata, configuration, relationships or other objects changed.' );
+	$desired = 'restore' === $mode ? $original : $candidate;
+	$priority = $current['snippets']['controller']['config']['priority'];
+	$desired_priority = 'restore' === $mode ? 10 : 9;
+	if ( 'apply' === $mode && ( $now !== $candidate || $priority !== 9 ) ) {
+		swq_privacy_require( $current === $before, 'Concurrent change or partial deployment. Preserve evidence and inspect before recovery.' );
+	}
+	if ( 'verify' === $mode ) {
+		swq_privacy_require( $now === $desired && $priority === 9, 'Incomplete installation.' );
+	} else {
+		// Each write is independently verified. Recovery permits only the known
+		// original and candidate values, including either single-field transition.
+		$steps = [ 'controller', 'priority', 'zh', 'en', 'ja' ];
+		foreach ( $steps as $key ) {
+			$is_priority = 'priority' === $key;
+			if ( $is_priority ? $priority === $desired_priority : $now[$key] === $desired[$key] ) { continue; }
+			$id = $is_priority ? $controller['id'] : $targets[$key]['id'];
+			$check = static function () use ( $manifest, $current, $wpdb, $lock ) {
+				swq_privacy_require( (string) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_USED_LOCK(%s)', $lock ) ) === (string) $wpdb->get_var( 'SELECT CONNECTION_ID()' ) &&
+					swq_privacy_snapshot( $manifest ) === $current, 'Concurrent change during maintenance; stop for review.' );
+			};
+			$check();
+			if ( $is_priority ) {
+				$guard = static function ( $value, $object_id, $meta_key ) use ( $check, $id ) {
+					if ( $object_id === $id && '_wpcode_priority' === $meta_key ) { $check(); }
+					return $value;
+				};
+				add_filter( 'update_post_metadata', $guard, PHP_INT_MAX, 3 );
+				try {
+					swq_privacy_require( true === update_post_meta( $id, '_wpcode_priority', $desired_priority, $priority ), 'Native priority save failed.' );
+				} finally { remove_filter( 'update_post_metadata', $guard, PHP_INT_MAX ); }
+				$priority = $desired_priority;
+			} else {
+				$guard = static function ( $data, $post ) use ( $check, $id ) {
+					if ( (int) ( $post['ID'] ?? 0 ) === $id ) { $check(); }
+					return $data;
+				};
+				add_filter( 'wp_insert_post_data', $guard, PHP_INT_MAX, 2 );
+				try {
+					$result = wp_update_post( wp_slash( [ 'ID'=>$id, 'post_content'=>$desired[$key] ] ), true );
+					swq_privacy_require( $result === $id, 'Native save failed: ' . $id );
+				} finally { remove_filter( 'wp_insert_post_data', $guard, PHP_INT_MAX ); }
+				$now[$key] = $desired[$key];
 			}
-		}
-		$menu = $snapshot['menus'][ $lang ]['post'];
-		swq_privacy_require( $menu['post_type'] === 'wp_navigation' && $menu['post_status'] === 'publish' &&
-			hash( 'sha256', $menu['post_content'] ) === $manifest['menus'][ $lang ]['sha256'], 'Footer menu baseline differs: ' . $lang );
-	}
-}
-
-function swq_privacy_menu_candidate( string $original, array $policy, array $menu ): string {
-	$existing = array_filter( parse_blocks( $original ), static fn( $block ) => (int) ( $block['attrs']['id'] ?? 0 ) === $policy['id'] );
-	swq_privacy_require( count( $existing ) === (int) $menu['policy_link_exists'] && ! str_contains( $original, 'swq-privacy-choices' ), 'Unexpected existing privacy links.' );
-	$make = static fn( array $attrs ) => serialize_block( [ 'blockName' => 'core/navigation-link', 'attrs' => $attrs, 'innerBlocks' => [], 'innerContent' => [] ] );
-	$content = $original;
-	if ( ! $existing ) {
-		$content .= "\n\n" . $make( [ 'label' => $menu['label'], 'type' => 'page', 'id' => $policy['id'], 'url' => $policy['url'], 'kind' => 'post-type' ] );
-	}
-	return $content . "\n\n" . $make( [ 'label' => $menu['choices_label'], 'type' => 'custom', 'url' => $policy['url'] . '#privacy-choices', 'kind' => 'custom', 'className' => 'swq-privacy-choices' ] );
-}
-
-function swq_privacy_candidate( array $manifest, array $before, string $asset_dir ): array {
-	$candidate = [ 'controller' => file_get_contents( $asset_dir . '/analytics-consent.html' ) ];
-	$loader_ids = [];
-	foreach ( [ 'controller', 'duplicate', 'advertising' ] as $role ) {
-		$loader_ids[] = $manifest['snippets'][ $role ]['id'];
-	}
-	$exclusion = file_get_contents( $asset_dir . '/script-exclusion.php' );
-	swq_privacy_require( str_starts_with( $exclusion, "<?php\n" ) && ! str_contains( $before['snippets']['shared']['config']['code'], '$swq_privacy_snippet_ids' ), 'Unexpected script exclusion source.' );
-	$candidate['shared'] = $before['snippets']['shared']['config']['code'] . "\n\n" . '$swq_privacy_snippet_ids = ' . var_export( $loader_ids, true ) . ";\n" . substr( $exclusion, 6 );
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		$candidate['policies'][ $lang ] = file_get_contents( $asset_dir . '/' . $entry['file'] );
-		swq_privacy_require( str_contains( $candidate['policies'][ $lang ], 'href="/"' ) && str_contains( $candidate['policies'][ $lang ], 'id="privacy-choices"' ) &&
-			! str_contains( $candidate['policies'][ $lang ], 'data-swq-privacy-revoke' ), 'Invalid policy privacy choices guidance.' );
-		$candidate['menus'][ $lang ] = swq_privacy_menu_candidate( $before['menus'][ $lang ]['post']['post_content'], $entry, $manifest['menus'][ $lang ] );
-	}
-	return $candidate;
-}
-
-function swq_privacy_save_content( int $id, string $content ): void {
-	$result = wp_update_post( wp_slash( [ 'ID' => $id, 'post_content' => $content ] ), true );
-	swq_privacy_require( ! is_wp_error( $result ) && $result === $id && get_post_field( 'post_content', $id, 'raw' ) === $content, 'Native content save failed: ' . $id );
-}
-
-function swq_privacy_save_snippet( int $id, string $title, string $code, bool $active ): void {
-	$snippet = new WPCode_Snippet( $id );
-	$snippet->title = wp_slash( $title );
-	$snippet->code = wp_slash( $code );
-	$snippet->active = $active;
-	// Match WPCode's native admin save context for activation of slashed PHP source.
-	wpcode()->execute->set_activation_code_slashed( true );
-	try {
-		$saved = (int) $snippet->save();
-	} finally {
-		wpcode()->execute->set_activation_code_slashed( false );
-	}
-	swq_privacy_require( $saved === $id, 'WPCode save failed: ' . $id );
-	$actual = new WPCode_Snippet( $id );
-	swq_privacy_require( $actual->get_code() === $code && $actual->get_title() === $title && $actual->is_active() === $active, 'WPCode save verification failed: ' . $id );
-}
-
-function swq_privacy_config_without_code( array $cfg ): array {
-	unset( $cfg['code'], $cfg['compiled_code'], $cfg['modified'], $cfg['title'] );
-	return $cfg;
-}
-
-function swq_privacy_verify( array $manifest, array $before, array $candidate, bool $restored ): array {
-	$after = swq_privacy_snapshot( $manifest );
-	swq_privacy_require( $after['privacy_page_id'] === $before['privacy_page_id'], 'Configured privacy policy page changed.' );
-	$ids = array_column( $manifest['policies'], 'id' );
-	$group = array_combine( array_keys( $manifest['policies'] ), $ids );
-	ksort( $group );
-	foreach ( $manifest['snippets'] as $role => $entry ) {
-		$a = $after['snippets'][ $role ];
-		$b = $before['snippets'][ $role ];
-		$code = ! $restored && isset( $candidate[ $role ] ) ? $candidate[ $role ] : $b['config']['code'];
-		$title = ! $restored && $role === 'controller' ? $entry['new_title'] : $b['config']['title'];
-		swq_privacy_require( $a['config']['code'] === $code && $a['config']['title'] === $title &&
-			$a['active'] === ( $restored || $role !== 'duplicate' ) &&
-			swq_privacy_config_without_code( $a['config'] ) === swq_privacy_config_without_code( $b['config'] ), 'Snippet verification failed: ' . $role );
-	}
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		$a = $after['policies'][ $lang ];
-		$b = $before['policies'][ $lang ];
-		$expected = $restored ? $b['post']['post_content'] : $candidate['policies'][ $lang ];
-		$expected_menu = $restored ? $before['menus'][ $lang ]['post']['post_content'] : $candidate['menus'][ $lang ];
-		$expected_terms = $restored ? $b['translation_term_ids'] : $before['policies']['zh']['translation_term_ids'];
-		swq_privacy_require( $a['post']['post_content'] === $expected && $a['post']['post_title'] === $b['post']['post_title'] &&
-			$a['post']['post_status'] === $b['post']['post_status'] && $a['post']['post_name'] === $b['post']['post_name'] && $a['language'] === $lang &&
-			$a['post']['post_date'] === $b['post']['post_date'] && $a['url'] === $b['url'] &&
-			$a['translations'] === ( $restored ? $b['translations'] : $group ) && $a['translation_term_ids'] === $expected_terms && $after['menus'][ $lang ]['post']['post_content'] === $expected_menu,
-			'Policy, relation or navigation verification failed: ' . $lang );
-	}
-	return $after;
-}
-
-$manifest_sha = hash_file( 'sha256', $manifest_path );
-if ( $mode === 'backup' ) {
-	$before = swq_privacy_snapshot( $manifest );
-	swq_privacy_check_baseline( $manifest, $before );
-	$candidate = swq_privacy_candidate( $manifest, $before, $asset_dir );
-	swq_privacy_require( ! file_exists( $backup_path ), 'Existing backup must be preserved.' );
-	$payload = wp_json_encode( [ 'manifest_sha256' => $manifest_sha, 'before' => $before, 'candidate' => $candidate ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
-	swq_privacy_require( file_put_contents( $backup_path, $payload, LOCK_EX ) === strlen( $payload ), 'Backup write failed.' );
-	chmod( $backup_path, 0600 );
-	echo wp_json_encode( [ 'backup_sha256' => hash_file( 'sha256', $backup_path ), 'mode' => $mode ] ), "\n";
-	return;
-}
-$backup = json_decode( file_get_contents( $backup_path ), true, 512, JSON_THROW_ON_ERROR );
-swq_privacy_require( ( fileperms( $backup_path ) & 0777 ) === 0600 && $backup['manifest_sha256'] === $manifest_sha, 'Backup identity differs.' );
-$before = $backup['before'];
-$candidate = swq_privacy_candidate( $manifest, $before, $asset_dir );
-swq_privacy_require( $candidate === $backup['candidate'], 'Candidate changed after backup.' );
-$current = swq_privacy_snapshot( $manifest );
-$controller = $manifest['snippets']['controller'];
-$duplicate = $manifest['snippets']['duplicate'];
-$shared = $manifest['snippets']['shared'];
-if ( $mode === 'apply' ) {
-	swq_privacy_check_baseline( $manifest, $current );
-	swq_privacy_require( $current === $before, 'Objects changed since backup.' );
-	swq_privacy_save_snippet( $shared['id'], $shared['title'], $candidate['shared'], true );
-	// Inactivate the old independent loader first, so no request can run both implementations.
-	swq_privacy_save_snippet( $duplicate['id'], $duplicate['title'], $before['snippets']['duplicate']['config']['code'], false );
-	swq_privacy_save_snippet( $controller['id'], $controller['new_title'], $candidate['controller'], true );
-	$group = [];
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		swq_privacy_save_content( $entry['id'], $candidate['policies'][ $lang ] );
-		swq_privacy_save_content( $manifest['menus'][ $lang ]['id'], $candidate['menus'][ $lang ] );
-		$group[ $lang ] = $entry['id'];
-	}
-	pll_save_post_translations( $group );
-} else {
-	// Only restore objects still at their reviewed old or candidate content, including a partial apply.
-	swq_privacy_require( $current['privacy_page_id'] === $before['privacy_page_id'], 'Configured privacy policy page changed outside P8.' );
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		foreach ( [ 'post_type', 'post_status', 'post_title', 'post_name', 'post_date', 'post_date_gmt' ] as $field ) {
-			swq_privacy_require( $current['policies'][ $lang ]['post'][ $field ] === $before['policies'][ $lang ]['post'][ $field ] &&
-				$current['menus'][ $lang ]['post'][ $field ] === $before['menus'][ $lang ]['post'][ $field ], 'Policy or menu identity changed outside P8.' );
-		}
-		swq_privacy_require( $current['policies'][ $lang ]['language'] === $lang && $current['policies'][ $lang ]['url'] === $before['policies'][ $lang ]['url'], 'Policy language or URL changed outside P8.' );
-		swq_privacy_require( in_array( $current['policies'][ $lang ]['post']['post_content'], [ $before['policies'][ $lang ]['post']['post_content'], $candidate['policies'][ $lang ] ], true ) &&
-			in_array( $current['menus'][ $lang ]['post']['post_content'], [ $before['menus'][ $lang ]['post']['post_content'], $candidate['menus'][ $lang ] ], true ), 'Policy or menu changed outside P8.' );
-		foreach ( $current['policies'][ $lang ]['translations'] as $translation_lang => $translation_id ) {
-			swq_privacy_require( ( $manifest['policies'][ $translation_lang ]['id'] ?? null ) === $translation_id, 'Unrelated translation member found.' );
+			if ( $id === $controller['id'] ) { ( new WPCode_Snippet( $id ) )->rebuild_cache(); }
+			$current = swq_privacy_snapshot( $manifest );
+			swq_privacy_require( swq_privacy_bodies( $current ) === $now && $current['snippets']['controller']['config']['priority'] === $priority &&
+				swq_privacy_protected( $current ) === $protected, 'Unexpected change after save: ' . $id );
 		}
 	}
-	swq_privacy_require( in_array( $current['snippets']['controller']['config']['code'], [ $before['snippets']['controller']['config']['code'], $candidate['controller'] ], true ) &&
-		in_array( $current['snippets']['shared']['config']['code'], [ $before['snippets']['shared']['config']['code'], $candidate['shared'] ], true ) &&
-		$current['snippets']['duplicate']['config']['code'] === $before['snippets']['duplicate']['config']['code'] &&
-		$current['snippets']['advertising'] === $before['snippets']['advertising'], 'Snippet changed outside P8.' );
-	foreach ( [ 'controller', 'duplicate', 'shared' ] as $role ) {
-		swq_privacy_require( swq_privacy_config_without_code( $current['snippets'][ $role ]['config'] ) === swq_privacy_config_without_code( $before['snippets'][ $role ]['config'] ), 'Snippet configuration changed outside P8.' );
-	}
-	swq_privacy_require( in_array( $current['snippets']['controller']['config']['title'], [ $controller['title'], $controller['new_title'] ], true ) &&
-		$current['snippets']['duplicate']['config']['title'] === $duplicate['title'] &&
-		$current['snippets']['shared']['config']['title'] === $shared['title'], 'Snippet title changed outside P8.' );
-	foreach ( $manifest['policies'] as $lang => $entry ) {
-		swq_privacy_save_content( $entry['id'], $before['policies'][ $lang ]['post']['post_content'] );
-		swq_privacy_save_content( $manifest['menus'][ $lang ]['id'], $before['menus'][ $lang ]['post']['post_content'] );
-	}
-	foreach ( $manifest['original_groups'] as $group ) {
-		pll_save_post_translations( $group );
-	}
-	swq_privacy_save_snippet( $controller['id'], $controller['title'], $before['snippets']['controller']['config']['code'], true );
-	swq_privacy_save_snippet( $duplicate['id'], $duplicate['title'], $before['snippets']['duplicate']['config']['code'], true );
-	swq_privacy_save_snippet( $shared['id'], $shared['title'], $before['snippets']['shared']['config']['code'], true );
+	$final = swq_privacy_snapshot( $manifest );
+	swq_privacy_require( swq_privacy_bodies( $final ) === $desired && $final['snippets']['controller']['config']['priority'] === $desired_priority && swq_privacy_protected( $final ) === $protected, 'Final verification failed.' );
+	echo wp_json_encode( [ 'mode'=>$mode, 'sha256'=>array_map( static fn( $body ) => hash( 'sha256', $body ), $desired ), 'priority'=>$desired_priority, 'header_order'=>$final['header_order'], 'duplicate_active'=>false, 'verified'=>true ] ), "\n";
+} finally {
+	$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
 }
-$after = swq_privacy_verify( $manifest, $before, $candidate, $mode === 'restore' );
-echo wp_json_encode( [ 'mode' => $mode, 'controller_sha256' => hash( 'sha256', $after['snippets']['controller']['config']['code'] ), 'shared_sha256' => hash( 'sha256', $after['snippets']['shared']['config']['code'] ), 'duplicate_active' => $after['snippets']['duplicate']['active'], 'policies' => array_map( static fn( $p ) => [ 'id' => $p['post']['ID'], 'url' => $p['url'], 'group' => $p['translations'], 'translation_term_ids' => $p['translation_term_ids'] ], $after['policies'] ) ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT ), "\n";
