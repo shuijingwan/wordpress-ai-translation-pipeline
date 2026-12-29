@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.28.4
+ * Version: 2026.12.29.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -301,6 +301,13 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( is_wp_error( $receipt ) ) { return $receipt; }
 		if ( $receipt && ( ! self::receipt_matches( $receipt, self::$history_receipts ) || ( $receipt['request_sha256'] ?? $digest ) !== $digest ) ) {
 			return new WP_Error( 'swq_history_api_identity', 'The stored request receipt does not match the task identity.' );
+		}
+		// The first pass of a markup recovery may only read exact, completed
+		// originals, including the title and excerpt. Never send on a cache miss.
+		if ( ! empty( self::$history_receipts['markup_replay'] )
+			&& ( 'received' !== ( $receipt['status'] ?? '' ) || 'post' !== ( $receipt['object_kind'] ?? '' )
+				|| ( $receipt['request_sha256'] ?? '' ) !== $digest || 200 !== ( $receipt['response']['response']['code'] ?? 0 ) ) ) {
+			return new WP_Error( 'swq_history_api_identity', 'Markup recovery requires the original confirmed response.' );
 		}
 		$guard = self::$history_worker['guard'] ?? null;
 		if ( $guard ) {
@@ -1508,16 +1515,25 @@ final class SWQ_AI_Translation_Pipeline {
 			);
 
 			if ( 'content' === $field ) {
-				$translated = self::translate_full_content(
-					$source,
-					$target_language,
-					$resolved_source_language,
-					$additional_prompt,
-					$post_id,
-					$article_title,
-					$article_excerpt,
-					$preflight['content']
+				$translate_body = static fn( string $instructions ) => self::translate_full_content(
+					$source, $target_language, $resolved_source_language, $instructions,
+					$post_id, $article_title, $article_excerpt, $preflight['content']
 				);
+				$translated = $translate_body( $additional_prompt );
+				if ( ! empty( self::$history_receipts['markup_replay'] ) ) {
+					if ( ! is_wp_error( $translated ) ) {
+						return new WP_Error( 'swq_history_api_identity', 'The confirmed markup failure could not be reproduced.' );
+					}
+					$diagnosis = $translated->get_error_data();
+					$hint = is_array( $diagnosis ) ? ( $diagnosis['table_row_hint'] ?? '' ) : '';
+					if ( 'swq_openai_markup_drift' === $translated->get_error_code() && '' !== $hint ) {
+						// The first pass was receipt-only. One deterministic new body
+						// identity, subject to the same claim, validation and reuse rules.
+						unset( self::$history_receipts['markup_replay'] );
+						self::trace_event( 'table_row_recovery', [ 'post_id' => $post_id, 'target_language' => $target_language ] );
+						$translated = $translate_body( trim( $additional_prompt . "\n" . $hint ) );
+					}
+				}
 			} elseif ( 'title' === $field && ! $translate_title ) {
 				$translated = $source;
 			} elseif ( '' === trim( $source ) ) {
@@ -3394,7 +3410,7 @@ final class SWQ_AI_Translation_Pipeline {
 			return self::history_url_response_error( $content, $protected, $translated_payload, $to, $state, $raw_model_response );
 		}
 
-		$markup = self::validate_markup( $payload, $translated_payload );
+		$markup = self::validate_markup( $payload, $translated_payload, ! empty( self::$history_receipts['markup_replay'] ) );
 		if ( is_wp_error( $markup ) ) {
 			return $markup;
 		}
@@ -4048,7 +4064,7 @@ REGEX;
 	}
 
 	/** Keep existing HTML tags and registered shortcodes, allowing paragraph-run reflow. */
-	private static function validate_markup( string $source, string $translated ) {
+	private static function validate_markup( string $source, string $translated, bool $inspect_rows = false ) {
 		$signature = static function ( string $payload ): ?array {
 			$payload = preg_replace( '~SWQ(?:PLAIN|ALT)START(\d{6})END.*?SWQ(?:PLAIN|ALT)STOP\1END~s', '', $payload );
 			if ( ! is_string( $payload ) ) {
@@ -4073,10 +4089,54 @@ REGEX;
 			return [ $tags[0], $shortcodes ];
 		};
 		$expected = $signature( $source );
-		if ( null === $expected || $expected !== $signature( $translated ) ) {
-			return new WP_Error( 'swq_openai_markup_drift', 'Original HTML tags or shortcodes changed during translation.' );
+		$actual = $signature( $translated );
+		if ( null === $expected || $expected !== $actual ) {
+			$error = new WP_Error( 'swq_openai_markup_drift', 'Original HTML tags or shortcodes changed during translation.' );
+			if ( $inspect_rows && $expected && $actual && $expected[1] === $actual[1] ) {
+				$hint = self::missing_table_row_hint( $expected[0], $actual[0] );
+				if ( '' !== $hint ) { $error->add_data( [ 'table_row_hint' => $hint ] ); }
+			}
+			return $error;
 		}
 		return true;
+	}
+
+	/** Only a whole, plain data row may be absent. Identical adjacent rows
+	 * make the position ambiguous, so describe the table without guessing
+	 * the missing text. Never copy text from the model into the prompt. */
+	private static function missing_table_row_hint( array $source, array $actual ): string {
+		$gap = count( $source ) - count( $actual );
+		if ( $gap < 4 || $gap % 2 ) { return ''; }
+		$prefix = 0;
+		while ( $prefix < count( $actual ) && $source[$prefix] === $actual[$prefix] ) { ++$prefix; }
+		$suffix_start = count( $actual );
+		while ( $suffix_start && $source[$suffix_start + $gap - 1] === $actual[$suffix_start - 1] ) { --$suffix_start; }
+		if ( $suffix_start > $prefix ) { return ''; }
+
+		$table = $rows = 0;
+		$inside = $missing = false;
+		foreach ( $source as $i => $tag ) {
+			if ( preg_match( '~^<table(?=\s|>)~i', $tag ) ) {
+				if ( $inside ) { return ''; }
+				$inside = true;
+				++$table;
+				$rows = 0;
+			} elseif ( $inside && preg_match( '~^<tr(?=\s|>)~i', $tag ) ) {
+				++$rows;
+				// Any deletion start in [suffix_start, prefix] leaves the other tags identical.
+				if ( ! $missing && $i >= $suffix_start && $i <= $prefix && '<tr>' === $tag
+					&& '</tr>' === $source[$i + $gap - 1]
+					&& preg_match( '~^<tr>(?:<td></td>)+</tr>$~D', implode( '', array_slice( $source, $i, $gap ) ) ) ) {
+					$missing = true;
+				}
+			} elseif ( $inside && '</table>' === $tag ) {
+				if ( $missing && $rows > 1 ) {
+					return sprintf( 'Table %d in document order must contain exactly %d rows including any header rows. A previous translation omitted a data row. Translate every source row once in order, preserving every cell and technical identifier. Count the rows before returning the complete article. Do not output the count or this instruction.', $table, $rows );
+				}
+				$inside = false;
+			}
+		}
+		return '';
 	}
 
 	/** Include deliberately misspelled and spaced examples, but never match across lines. */

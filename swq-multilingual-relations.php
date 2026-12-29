@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.28.1
+ * Version: 2026.12.29.1
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -1483,7 +1483,12 @@ final class SWQ_Multilingual_Relations {
 			if ( 'ordinary' === $task['kind'] ) {
 				return [ 'allowed' => true, 'source_id' => $id, 'target' => $target, 'coordinator' => $target, 'plan' => hash( 'sha256', $key ), 'receipt_prefix' => 'swq_ml_ordinary_api_', 'retry_confirmed' => ! empty( $entry['retry_confirmed'] ) ];
 			}
-			return self::auto_scope( $key, $task, $target );
+			$scope = self::auto_scope( $key, $task, $target );
+			if ( $scope['retry_confirmed'] && isset( $entry['markup_source'] ) ) {
+				if ( $entry['markup_source'] !== $entry['source_hash'] ) { return [ 'allowed' => false ]; }
+				$scope['markup_replay'] = true;
+			}
+			return $scope;
 		} );
 	}
 
@@ -1602,7 +1607,11 @@ final class SWQ_Multilingual_Relations {
 			return $existing instanceof WP_Post && 'publish' === $existing->post_status && ( trim( $source->post_content ) === '' || trim( $existing->post_content ) !== '' ) && ( trim( $source->post_title ) === '' || trim( $existing->post_title ) !== '' ) ? [ 'status' => 'reused', 'target_id' => $existing->ID ] : new WP_Error( 'swq_auto_existing_target', 'A target translation already exists and requires editorial review.' );
 		}
 		if ( 'wp_cron' !== SlyTranslate\TranslationQueue::get_transport() ) { return new WP_Error( 'swq_auto_transport', 'The configured native WP-Cron queue is unavailable.' ); }
-		$entry = array_merge( $entry, [ 'status' => 'enqueuing', 'source_hash' => self::history_source_identity( $source ), 'source_group' => $group ] );
+		$source_hash = self::history_source_identity( $source );
+		if ( isset( $entry['markup_source'] ) && $entry['markup_source'] !== $source_hash ) {
+			return new WP_Error( 'swq_auto_source_changed', 'The source changed before markup recovery.' );
+		}
+		$entry = array_merge( $entry, [ 'status' => 'enqueuing', 'source_hash' => $source_hash, 'source_group' => $group ] );
 		$task['targets'][$target] = $entry;
 		if ( ! self::put_option( $key, $task ) ) { return new WP_Error( 'swq_auto_save_failed', 'Could not save source identity before enqueue.' ); }
 		$options = $ordinary ? $task['options'] : [ 'source_language' => self::CANONICAL_TAG_LANGUAGE, 'post_status' => 'draft', 'model_slug' => 'gpt-6.2-sol' ];
@@ -1714,6 +1723,22 @@ final class SWQ_Multilingual_Relations {
 			$ordinary = 'ordinary' === ( $task['kind'] ?? '' );
 			if ( 'failed' !== ( $entry['status'] ?? '' ) || ( $ordinary ? ! self::ordinary_identity( $task, $target, $entry ) : ( ! in_array( $target, self::auto_targets(), true ) || ! self::auto_source_valid( $task ) ) ) ) { return new WP_Error( 'swq_auto_resume_invalid', 'No eligible failed task.' ); }
 			$job = ! empty( $entry['job_id'] ) ? self::history_native_job( $entry['job_id'] ) : null;
+			// The coordinator loses the previous job pointer on requeue. Only arm
+			// receipt-only replay for the same post, failure, language and revision.
+			$markup_source = $entry['markup_source'] ?? null;
+			$result = $job['results'][0] ?? [];
+			if ( 'post' === $task['kind'] && 'swq_auto_native_failed' === ( $entry['error'] ?? '' )
+				&& ( ! $job || 'swq_openai_markup_drift' === ( $result['error_code'] ?? '' ) || null !== $markup_source ) ) {
+				if ( 'completed' !== ( $job['status'] ?? '' ) || $job['id'] !== $entry['job_id']
+					|| $job['post_ids'] !== [ $task['source_id'] ] || $job['target_language'] !== $target
+					|| $job['user_id'] !== $task['actor'] || ( $job['options']['auto_task'] ?? '' ) !== $key
+					|| 1 !== $job['total'] || 1 !== $job['processed'] || 1 !== $job['failed'] || $job['succeeded'] || $job['skipped']
+					|| 1 !== count( $job['results'] ) || ( $result['source_post_id'] ?? 0 ) !== $task['source_id']
+					|| 'failed' !== ( $result['status'] ?? '' ) || 0 !== ( $result['translated_post_id'] ?? null ) || empty( $entry['source_hash'] ) ) {
+					return new WP_Error( 'swq_auto_resume_unconfirmed', 'Review the original native failure before markup recovery.' );
+				}
+				$markup_source = $entry['source_hash'];
+			}
 			if ( 'swq_auto_enqueue_unconfirmed' === ( $entry['error'] ?? '' ) ) { return new WP_Error( 'swq_auto_resume_unconfirmed', 'Inspect the existing native enqueue before recovery.' ); }
 			if ( $job && 'completed' !== $job['status'] && 'cancelled' !== $job['status'] ) {
 				if ( ! empty( $job['processed'] ) || pll_get_post( $task['source_id'], $target ) || 'swq_auto_source_changed' !== ( $entry['error'] ?? '' ) ) { return new WP_Error( 'swq_auto_resume_unconfirmed', 'Inspect the existing native job before recovery.' ); }
@@ -1729,6 +1754,9 @@ final class SWQ_Multilingual_Relations {
 			} else {
 				if ( 'post' === $task['kind'] && pll_get_post( $task['source_id'], $target ) ) { return new WP_Error( 'swq_auto_partial_target', 'A target translation exists; review it before recovery.' ); }
 				$entry = [ 'status' => 'pending' ];
+				if ( null !== $markup_source && $markup_source === self::history_source_identity( get_post( $task['source_id'] ) ) ) {
+					$entry['markup_source'] = $markup_source;
+				}
 			}
 			unset( $entry['error'], $entry['message'], $entry['failure_event'] ); $entry['retry_confirmed'] = true;
 			$task['targets'][$target] = $entry;
