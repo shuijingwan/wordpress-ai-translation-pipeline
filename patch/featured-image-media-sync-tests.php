@@ -29,7 +29,12 @@ $meta_delete_mode = 'success';
 $persist_update_result = true;
 $events = [];
 
-function add_filter(): void {}
+function add_filter( $name, $callback ): void {
+	if ( 'wp_insert_post_data' === $name ) { $GLOBALS['fixture_preserve'] = $callback; }
+}
+function remove_filter( $name, $callback ): void {
+	if ( 'wp_insert_post_data' === $name && $GLOBALS['fixture_preserve'] === $callback ) { unset( $GLOBALS['fixture_preserve'] ); }
+}
 function wp_slash( $value ) { return $value; }
 function metadata_exists( $type, $id, $key ): bool { return array_key_exists( $key, $GLOBALS['meta'][$id] ?? [] ); }
 function wp_json_encode( $value, int $flags = 0 ) { return json_encode( $value, $flags ); }
@@ -108,19 +113,14 @@ class WP_Error {
 	public function get_error_data() { return $this->data; }
 }
 
-class MockWpdb {
-	public string $posts = 'wp_posts';
-	public string $last_error = '';
-	public function update( string $table, array $data, array $where, array $formats, array $where_formats ) {
-		global $post_fields, $persist_update_result, $events;
-		$events[] = 'persist';
-		if ( false === $persist_update_result ) {
-			$this->last_error = 'simulated persist failure';
-			return false;
-		}
-		$post_fields[ (int) $where['ID'] ]['post_content'] = (string) $data['post_content'];
-		return 1;
-	}
+// Exercise the native save boundary used by persist_exact_post_content().
+function wp_update_post( array $post, bool $wp_error = false ) {
+	global $post_fields, $persist_update_result, $events;
+	$events[] = 'persist';
+	if ( ! $persist_update_result ) { return $wp_error ? new WP_Error( 'db_update_error' ) : 0; }
+	$data = $GLOBALS['fixture_preserve']( [ 'post_content' => 'filtered' ], $post );
+	$post_fields[ $post['ID'] ]['post_content'] = $data['post_content'];
+	return $post['ID'];
 }
 
 class MockTranslatedPost {
@@ -230,7 +230,7 @@ $reset = static function (): void {
 	$meta_delete_mode = 'success';
 	$persist_update_result = true;
 	$events = [];
-	$wpdb = new MockWpdb();
+	$wpdb = (object) [ 'posts' => 'wp_posts' ];
 };
 
 $source = static function (int $source_post = 10, int $attachment = 20): void {

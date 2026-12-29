@@ -35,8 +35,9 @@
 
 ## 仓库结构
 
-- `swq-ai-translation-pipeline.php`：正式维护及部署取件来源，生产基线 `2026.12.18.2`；本地 P1 候选 `2026.12.20.2` 基于已冻结的 P0，统一正常文章翻译入口、目标语言写作规则与 GPT-6.2 Sol Extra High 请求；保留其他已配置模型的适配。
-- `swq-multilingual-relations.php`：P0/P1 本地候选 MU Plugin，统一文章/术语语言关联、正式标签名称精确匹配、以中文为基准的全语言标签合并、可恢复日志、旧标签 ID 别名、精确缓存失效与系列分组关联。通过 SlyTranslate adapter、WordPress Abilities 和 REST 扩展接入原生流程。
+- `swq-ai-translation-pipeline.php` 负责整篇翻译、模型请求、回执复用、内容校验和精确保存。
+- `swq-multilingual-relations.php` 管理 Polylang 关联、标签合并与恢复、系列同步、首次翻译及中文更新后的覆盖调度。
+- `swq-internal-links/resolution.php` 为翻译流水线、离线预览和历史修复提供同一套内链判定规则。
 - `swq-blog-link-sanitizer-compatibility-test.php`：与独立博客链接清理插件配合的翻译流水线离线兼容性测试。链接清理插件的正式源码及独立测试由 [wordpress-blog-link-sanitizer](https://github.com/shuijingwan/wordpress-blog-link-sanitizer) 维护。
 - `polylang-batch-zh-to-en-tags.php`：本地已退役的旧复制入口，保留安全退出提示。生产仍是 2026-12-09 的旧同步脚本，其 9778 个历史映射审计属于历史证据。P0 统一入口见下文。
 - `sources/`：分析和复现所需的源码快照；其中可能包含安装态第三方插件源码。
@@ -123,6 +124,63 @@ P3 收尾基于 `eebe93a0980de0737e25a83327898c4f943e8b7c`，通用提示词强�
 流水线先校验原文与译文的 URL 值、顺序及边界。仅在已确认的可见 URL 片段中临时保护合法编码的百分号，保持十六进制大小写、参数、片段和相邻诊断文字。正常文本清洗和注册的元数据过滤器照常执行。临时标记只用于本次保存，不进入提示词或请求回执。保存后回读受保护字段，与预先清洗并校验的值逐字节比较。若写入结果有差异，任务返回 `swq_text_persistence_failed`，应检查已有目标后再决定如何处理。
 
 [编码与保存集成测试](tests/translation-percent-url-integration.php) 使用标记为本地测试的独立 WordPress、Polylang、SlyTranslate、Yoast 和模拟 HTTP 传输，直接核对数据库中的标题和 SEO 元数据。使用 P1 准备好的全新隔离库，运行 `php tests/translation-percent-url-integration.php /path/to/local-fixture`。在另一份新隔离库运行 [调度测试](tests/translation-scheduler-integration.php) 可验证原生历史队列和新文章自动发布。第三方适配器或元数据注册方式变化时，升级前需重跑这两项。
+
+## 已发布中文文章更新后自动覆盖
+
+自动覆盖沿用现有的自动翻译配置、目标语言、普通后台覆盖及失败通知。`wp_after_insert_post` 分开处理首次发布和已发布文章更新。对中文普通文章，前后均公开、无密码且有编辑和发布权限时，逐字节比较 `post_title`、`post_excerpt`、`post_content`。任一项变化就为可编辑、已公开、无密码且关联可靠的已有译文登记整篇覆盖。后台请求使用现有正式模型和提示策略。正文比较包括链接属性、代码和区块注释。相同内容、纯元数据变化、自动保存、修订、生成内容、历史维修和恢复均不登记覆盖。额外下架规则仍用于源文资格。
+
+- 编辑请求只登记普通任务。缺译不创建文章，原首次翻译和历史计划继续负责。已完成的历史成员可再覆盖。未派发的自动任务可以合并至最新源文，保持 FIFO 顺序。已派发、恢复中及手动任务保留原身份。新版本独立排队，旧版由原 worker 明确结算。
+- 在派发、模型请求和保存前核对源文与目标。已批准的成员必须仍在原组，可新增其他语言。术语解析后、应用层保存前，短事务按 ID 顺序锁定两篇文章，再次核验并在提交前读回。依赖同一可写 MySQL 连接和 InnoDB。不要在外层事务中调用。空摘要显式同步为空，空标题或正文停止并保留译文，修正中文后再处理。
+- 用 `wp swq multilingual auto status --source=ID` 按源文核实 `automatic_update`、目标语言、状态、任务键和原生任务。保存后若报告登记异常，先核实已持久化的任务及调度，缺项按普通手动覆盖入口补交。同文再次保存不会补交。`pending` 尚未派发时允许没有 `job_id`。
+- 核实目标、关联、内容和请求回执，获授权后才能用 `wp swq multilingual auto resume --task=KEY --target=LANG` 恢复同一身份。原文已变时检查最新任务，旧版不得强制重放。目标有人工修改时先核实取舍。未确认的请求不得自动重发。日语等历史任务在派发后遇到源文变化会停止，核对原生失败后通过既有 `history-run` 的 `resume` 恢复原计划。回滚不能撤回已执行的外部插件回调。
+- 历史与首次发布沿用原身份和回执键，在请求、保存及发布前复查中文源文资格。密码或下架限制可单独阻止任务。译文设有密码时禁止自动发布。已经派发的首次任务由核实归属的原生 worker 结算过期项，失败后按语言核对 `auto status` 并显式 `auto resume`。没有目标译文时仍由首次任务负责。旧版遗留的未结算任务需先恢复原 worker，待确认过期结算后再恢复最新版本。
+- 中文回到曾经的版本也是一次真实更新。后续请求已取代的旧失败记录保留供审核，不阻止新登记。仍需核对最近一次同版本失败和未确认付费请求。编辑成功后如果覆盖登记失败，请查错误日志及 REST 编辑响应头 `X-SWQ-Translation-Error`。已记录但未调度的自动覆盖任务进入失败通知和 `auto resume` 流程，恢复前先修复调度。
+- 在准备好的全新 P1 隔离库运行 `php tests/automatic-overwrite-integration.php /path/to/local-fixture`。测试会实际修改夹具文章、任务及翻译关系，使用 P1 的模拟传输。
+
+## 站内文章链接与历史修复
+
+[共享判定](swq-internal-links/resolution.php) 按[原译引用的位置和语言组](analysis/internal-link-preview-20261229.md)判定。普通引用在原译位置、双向语言组、公开状态及完整永久链接均可靠时跟随当前语言。描述性文字和正常重复引用可转换。中文站单独限制访问时，已公开的目标译文仍可用于普通引用。空链接保留原状。
+
+每个已本地化地址只抵扣一处普通引用。参数或片段必须按完整地址匹配。重复引用按区块和容器位置配对。保留作者标记 `keep-original-link`、明确指定的语言、并列版本、可见网址、技术示例、代码、媒体和结构化链接。缺译和地址冲突保留原址，缺链只记录。目标发布后用新快照重新预览。
+
+### 整篇翻译接入
+
+运行版本 `2026.12.29.4` 已部署并核对三个文件的内容摘要。取件时先放置 `mu-plugins/swq-internal-links/resolution.php`，再更新同级入口 `mu-plugins/swq-ai-translation-pipeline.php`。最后配套更新 `mu-plugins/swq-multilingual-relations.php`。三个文件应作为同一版本取件，避免任务执行中混用版本。子目录文件按需加载，无独立钩子。沿用 SlyTranslate、Polylang、Yoast 和 WordPress HTML / 区块 API。生产运行无需 `tools/`、快照或维修计划。准备含本站日期路径和 href 的中文文章时，缺少共享文件或解析 API 会在发起模型请求前报错。站点结构不支持、Yoast 不可用或单条目标无法核实时保留原址。
+
+服务端与客户端在 `apply_validated_package()` 汇合。只处理中文 `post`。先执行既有模型、URL、标记和结构校验，再重新核实源正文和引用组，逐处替换允许的 href 并反向验证全部字节。将同一结果交给 SlyTranslate 的 content 单元和后续 ACF 合并、清理插件保护、精确保存及读回。原始响应和请求回执保持不变，发布回执使用实际保存的字段。解析仅在本篇范围内按引用去重，原因计数记录为 `internal_links`。内链本地化不单独监听保存事件或创建任务。
+
+首次创建的译文可以还没有 ID、索引或正式地址。已有目标继续受覆盖权限、语言和关联检查约束。被引用的中文文章和目标译文必须在 WordPress 中已发布且无密码，并通过组、日期、正式地址和索引校验。中文站独立的 404 限制沿用上文规则。
+
+### 离线预览
+
+[只读导出器](tools/internal-link-readonly-export.php) 沿用 P6 的独立 CLI 标准输入方式。经授权后才可用已有 SSH 连接传入 PHP CLI，在本机以 `umask 077` 保存到私有目录。使用一致性只读事务，不引导 WordPress。清单含公开无密码正文、语言及翻译组、站点链接设置与 Yoast 永久链接索引。非公开关联成员只留身份元数据。不要提交清单、备份、原始报告或私人操作脚本。
+
+使用本机 WordPress 6.9+ 源码和带 iconv 的 PHP CLI，每次指定新目录。默认扫描全部译文。单篇示例中的 `POST_ID` 需设为要核对的文章 ID。`--post` 可指定原文或译文 ID。
+
+```bash
+php tools/internal-link-preview.php "$WP" "$SNAPSHOT" tmp/link-all
+php tools/internal-link-preview.php "$WP" "$SNAPSHOT" tmp/link-en --lang=en --post="${POST_ID:?}"
+php tests/internal-link-resolution.php "$WP" "$SNAPSHOT" tmp/link-all
+```
+
+`summary.md` 和 `stats.json` 给出统计。`articles.jsonl` 含零链接文章。`all.jsonl` 的互斥分组为 `candidates`、`protected`、`unavailable`、`unverified`、`review`、`missing`。缺链单列。位置按区块、容器、序号和 UTF-8 字节标注。报告包含正文片段，仅供私下核对。`plan.json` 包含候选文章和源文摘要、组成员、链接位置、完整新旧地址和预期结果摘要。仅支持独立语言域名和年月日加文章 ID 的结构，严格核对日期、域名及索引。
+
+### 仅限隔离库的保存与恢复
+
+[历史修复入口](tools/internal-link-repair.php) 仅通过 WP-CLI 显式加载。没有接入翻译、发布或定时任务。使用带 `.swq-p0-test-fixture` 标记的本地副本及私有计划目录，两者位于仓库 tmp 或 /tmp。使用独立禁网 MySQL 库 `swq_links`、Unix 套接字、InnoDB、local 环境、关闭 Cron 派发和外部对象缓存。测试引导需先拦截所有 HTTP、模型请求和邮件，设置 `WP_HTTP_BLOCK_EXTERNAL`，进程同时禁用外网。需有正式关系插件、Polylang、Yoast 和有管理、编辑及 unfiltered_html 权限的隔离测试用户。
+
+审核具体变更后，传入独立确认的 `APPROVED_SHA256`。下例只演示单篇。修复筛选按实际写入的文章 ID 和语言取交集，省略筛选即处理清单全量。
+
+```bash
+wp --path="$FIXTURE" --user="$ACTOR" --require="$PWD/tools/internal-link-repair.php" swq link-repair apply "$PLAN" "$APPROVED_SHA256" --post="${POST_ID:?}" --lang=en
+wp --path="$FIXTURE" --user="$ACTOR" --require="$PWD/tools/internal-link-repair.php" swq link-repair restore "$PLAN" "$APPROVED_SHA256" --post="${POST_ID:?}"
+```
+
+首次保存前在关系锁及单篇数据库事务内读取当前正文，重新生成计划并核对所有字段。备份保存于清单同级私有目录 `backup-清单摘要/文章ID`。首次异常停止该批次，已完成文章保留结果。重跑已完成项或恢复时，核对批准清单、实际结果摘要、备份、当前身份和原有关系。允许新增语言，引用目标后来撤回也可恢复。必要映射冲突、正文变化或备份损坏会阻止写入。恢复会更新修改时间，可能触发缓存及索引事件。是否产生修订取决于站点配置。事务无法撤销外部副作用。
+
+[异常与恢复测试](tests/internal-link-repair.php) 在同一类空闲夹具中用 `wp --path="$FIXTURE" --user="$ACTOR" eval-file tests/internal-link-repair.php "$EMPTY_PRIVATE_DIR"` 运行，会创建合成文章。历史清理的合并数据及其准备函数仅保存在私有测试目录，常规命令不含署名清理逻辑。
+
+[客户端整篇保存测试](tests/internal-link-pipeline.php) 使用相同隔离限制及四语言夹具（zh/en/ja/de），需预装上述三个配套文件、独立 HTTPS 域名、日期加 ID 的链接结构、可用的默认分类映射和 Yoast，关闭自动任务配置。运行 `wp --path="$FIXTURE" --user="$ACTOR" eval-file tests/internal-link-pipeline.php`。测试会创建合成文章和页面，在没有 ACF 时用单个模拟文本字段验证 SlyTranslate 合并。
 
 ## 博客链接清理插件兼容性
 

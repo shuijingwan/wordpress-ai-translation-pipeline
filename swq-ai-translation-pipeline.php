@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.29.1
+ * Version: 2026.12.29.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -292,8 +292,61 @@ final class SWQ_AI_Translation_Pipeline {
 		return false;
 	}
 
+	/** Re-read the owning article even during a nested automatic term request. */
+	public static function queued_source_error(): ?WP_Error {
+		$scope = self::$history_receipts;
+		if ( isset( $scope['article_hash'] ) && ! SWQ_Multilingual_Relations::queued_source_current( $scope['article_id'], $scope['article_hash'] ) ) {
+			return new WP_Error( empty( $scope['receipt_prefix'] ) ? 'history_source_changed' : 'swq_auto_source_changed', 'The queued source changed or lost publication eligibility.' );
+		}
+		return null;
+	}
+
+	private static function overwrite_changed(): bool {
+		return ! empty( self::$history_receipts['overwrite_key'] ) && ! SWQ_Multilingual_Relations::overwrite_current( self::$history_receipts );
+	}
+
+	/** Called inside the relation lock after term resolution. Never wait for a model under row locks. */
+	public static function save_queued_overwrite( int $source, int $target, array $data, callable $save ) {
+		global $wpdb;
+		if ( empty( self::$history_receipts['overwrite_key'] ) ) { return $save(); }
+		// SET TRANSACTION fails inside an existing transaction. Never implicitly commit a caller's work.
+		$failure = new WP_Error( 'swq_overwrite_transaction', 'Cannot confirm the queued overwrite transaction.' );
+		if ( false === $wpdb->query( 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED' ) || false === $wpdb->query( 'START TRANSACTION' ) ) { return $failure; }
+		$committed = false;
+		try {
+			$rows = $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE ID IN (%d,%d) ORDER BY ID FOR UPDATE", $source, $target ) );
+			if ( 2 !== count( $rows ) || self::overwrite_changed() ) {
+				return new WP_Error( 'swq_auto_source_changed', 'The source or target changed before saving.' );
+			}
+			$result = $save();
+			if ( is_wp_error( $result ) ) { return $result; }
+			// The native adapter does not return wp_update_post() failures. Read the
+			// actual fields while both rows are still locked, including a blank excerpt.
+			if ( ! empty( self::$history_receipts['automatic_update'] ) ) {
+				wp_cache_delete( $target, 'posts' );
+				$post = get_post( $target );
+				if ( ! $post || 'publish' !== $post->post_status || '' !== $post->post_password
+					|| $post->post_content !== ( $data['post_content'] ?? null ) || $post->post_excerpt !== ( $data['post_excerpt'] ?? null )
+					|| $post->post_title !== sanitize_text_field( $data['post_title'] ?? '' ) ) {
+					return new WP_Error( 'swq_overwrite_readback', 'The native save differs from the approved overwrite.' );
+				}
+			}
+			if ( $target !== (int) $result || false === $wpdb->query( 'COMMIT' ) ) { return $failure; }
+			$committed = true;
+			return $result;
+		} finally {
+			if ( ! $committed ) {
+				$wpdb->query( 'ROLLBACK' );
+				clean_post_cache( $target );
+			}
+		}
+	}
+
 	private static function history_request_receipt( $preempt, array $args ) {
 		if ( ! self::$history_receipts || false !== $preempt ) { return $preempt; }
+		$error = self::queued_source_error();
+		if ( $error ) { return $error; }
+		if ( self::overwrite_changed() ) { return new WP_Error( 'swq_auto_source_changed', 'The overwrite input changed before transport.' ); }
 		$key = self::history_receipt_key( $args );
 		if ( ! empty( self::$state['active'] ) ) { self::$state['receipt_key'] = $key; }
 		$digest = hash( 'sha256', $args['body'] );
@@ -1145,15 +1198,20 @@ final class SWQ_AI_Translation_Pipeline {
 			$scope = class_exists( 'SWQ_Multilingual_Relations' ) ? ( ! empty( $input['auto_task'] ) ? SWQ_Multilingual_Relations::auto_worker_scope( $job['target_language'], (string) $job_id, $post_id, (string) $input['auto_task'] ) : SWQ_Multilingual_Relations::history_worker_scope( $job['target_language'], (string) $job_id, $post_id, (string) ( $input['history_plan'] ?? '' ) ) ) : null;
 			if ( is_wp_error( $scope ) ) { return; }
 			self::$history_receipts = $scope;
-			if ( self::$history_receipts && empty( self::$history_receipts['allowed'] ) ) { return; }
+			if ( $scope && empty( $scope['allowed'] ) && empty( $scope['stale'] ) ) { return; }
 			$input['post_id'] = $post_id;
 			$input['target_language'] = $job['target_language'];
 			self::$queue_option = $key;
 			try {
 				$history_job = $scope && empty( $scope['receipt_prefix'] ) && ! empty( $input['history_plan'] );
 				if ( $history_job && time() < ( $job['swq_connect_retry']['not_before'] ?? 0 ) ) { return; }
-				$result = $history_job ? self::start_history_worker( $job ) : true;
-				if ( ! is_wp_error( $result ) ) { $result = self::translate_article( $input ); }
+				$result = ! empty( $scope['stale'] )
+					? new WP_Error( $history_job ? 'history_source_changed' : 'swq_auto_source_changed', 'The queued source or target changed.' )
+					: ( $history_job ? self::start_history_worker( $job ) : true );
+				if ( ! is_wp_error( $result ) ) {
+					$result = self::translate_article( $input );
+					if ( is_wp_error( $result ) ) { $result = self::queued_source_error() ?? $result; }
+				}
 			} catch ( Throwable $exception ) {
 				$result = new WP_Error( 'swq_queue_translation_exception', 'The queued translation raised an exception. Review the translation log.' );
 				self::trace_event( 'queue_translation_exception', [ 'post_id' => $post_id, 'type' => get_class( $exception ) ] );
@@ -1164,8 +1222,9 @@ final class SWQ_AI_Translation_Pipeline {
 				throw new RuntimeException( 'Cannot record the queued translation result. Inspect the existing target before retrying.' );
 			}
 			try {
+				$original = $job;
 				$job = self::fresh_queue_job( $key );
-				if ( ! $job || in_array( $post_id, array_column( $job['results'], 'source_post_id' ), true ) ) {
+				if ( ! $job || ( ! empty( $input['auto_task'] ) && $job !== $original ) || in_array( $post_id, array_column( $job['results'], 'source_post_id' ), true ) ) {
 					return;
 				}
 				if ( is_wp_error( $result ) && self::defer_connection( $job ) ) { return; }
@@ -1190,7 +1249,7 @@ final class SWQ_AI_Translation_Pipeline {
 			wp_set_current_user( $previous_user );
 			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
 		}
-		if ( $history && ! empty( $history['allowed'] ) ) { SWQ_Multilingual_Relations::history_tick( $history['coordinator'] ?? $history['target'] ); }
+		if ( ! empty( $history['allowed'] ) || ! empty( $history['stale'] ) ) { SWQ_Multilingual_Relations::history_tick( $history['coordinator'] ?? $history['target'] ); }
 	}
 
 	public static function handle_single_translate(): void {
@@ -1605,7 +1664,22 @@ final class SWQ_AI_Translation_Pipeline {
 	/** Extend the native prepare protocol where its short scalar-only meta units omit configured data. */
 	private static function prepare_complete( array $input ) {
 		$prepared = SlyTranslate\ClientTranslationWorkflowService::prepare_single( $input );
-		return is_wp_error( $prepared ) ? $prepared : self::complete_meta_units( $prepared );
+		if ( is_wp_error( $prepared ) ) { return $prepared; }
+		// Check deployment before spending a model request. Never accept a source
+		// body or a list of allowed replacements from the caller.
+		if ( function_exists( 'PLL' ) && 'zh' === $prepared['source_language'] && 'post' === get_post_type( $prepared['source_post_id'] ) ) {
+			$source = array_column( $prepared['units'], 'source', 'id' )['content'] ?? '';
+			$home = get_option( 'polylang' )['domains']['zh'] ?? '';
+			if ( $home && false !== stripos( $source, 'href' ) && preg_match( '~' . preg_quote( $home, '~' ) . '/\d{4}/\d\d/\d\d/\d+/~', $source ) ) {
+				$file = __DIR__ . '/swq-internal-links/resolution.php';
+				if ( ! is_readable( $file ) || ! class_exists( 'WP_HTML_Tag_Processor' ) || ! class_exists( 'WP_Block_Processor' ) ) {
+					return new WP_Error( 'swq_link_dependency', 'The shared article link resolver or WordPress HTML API is missing.' );
+				}
+				if ( ! class_exists( 'SWQ_Internal_Links', false ) ) { require_once $file; }
+				$prepared['swq_link_source'] = $source;
+			}
+		}
+		return self::complete_meta_units( $prepared );
 	}
 
 	private static function complete_meta_units( array $prepared ) {
@@ -1651,7 +1725,7 @@ final class SWQ_AI_Translation_Pipeline {
 	public static function prepare_client_translation( $input ) {
 		$prepared = self::prepare_complete( is_array( $input ) ? $input : [] );
 		if ( ! is_wp_error( $prepared ) ) {
-			unset( $prepared['swq_structured_meta'], $prepared['swq_clear_meta'] );
+			unset( $prepared['swq_structured_meta'], $prepared['swq_clear_meta'], $prepared['swq_link_source'] );
 		}
 		return $prepared;
 	}
@@ -1849,7 +1923,7 @@ final class SWQ_AI_Translation_Pipeline {
 				return $validation;
 			}
 		}
-		return self::with_translation_model( $input, static fn() => self::apply_validated_package( $prepared, $input['translations'], $content, $adapter_fields ) );
+		return self::with_translation_model( $input, static fn() => self::apply_validated_package( $prepared, array_values( $input['translations'] ), $content, $adapter_fields ) );
 	}
 
 	private static function validate_client_content( string $source, string $value, string $to ) {
@@ -2022,6 +2096,10 @@ final class SWQ_AI_Translation_Pipeline {
 		if ( ! $existing_id && function_exists( 'get_post_field' ) && ! in_array( 'title', array_column( $translations, 'id' ), true ) && '' === trim( (string) get_post_field( 'post_title', $prepared['source_post_id'], 'raw' ) ) ) {
 			$translations[] = [ 'id' => 'title', 'translated' => '' ];
 		}
+		// SlyTranslate omits blank excerpts. An omitted overwrite field would leave old text online.
+		$clear_excerpt = ! empty( self::$history_receipts['automatic_update'] )
+			&& '' === trim( (string) get_post_field( 'post_excerpt', $prepared['source_post_id'], 'raw' ) );
+		if ( $clear_excerpt ) { $translations[] = [ 'id' => 'excerpt', 'translated' => '' ]; }
 		$apply_input = [
 			'source_post_id'  => absint( $prepared['source_post_id'] ),
 			'target_language' => (string) $prepared['target_language'],
@@ -2037,6 +2115,24 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 		if ( '' !== self::$queue_option && self::translation_cancelled() ) {
 			return new WP_Error( 'translation_cancelled', 'Translation cancelled before saving.' );
+		}
+		// Both entry points have now validated the unmodified model/client output.
+		// SlyTranslate merges ACF into its content unit. Mirror that exact input
+		// here for the sanitizer, final persistence and readback.
+		if ( isset( $prepared['swq_link_source'] ) ) {
+			$index = array_search( 'content', array_column( $translations, 'id' ), true );
+			if ( false === $index || $translations[$index]['translated'] !== $content ) {
+				return new WP_Error( 'swq_link_content', 'The validated content unit is missing or inconsistent.' );
+			}
+			try {
+				$localized = SWQ_Internal_Links::translate( $apply_input['source_post_id'], $apply_input['target_language'], $prepared['swq_link_source'], $content );
+			} catch ( RuntimeException $e ) {
+				return new WP_Error( 'swq_link_integrity', 'Could not verify localized article links.' );
+			}
+			if ( is_wp_error( $localized ) ) { return $localized; }
+			[ $content, $reasons ] = $localized;
+			$apply_input['translations'][$index]['translated'] = $content;
+			self::trace_event( 'internal_links', $reasons );
 		}
 		$acf_values = array_filter( array_column( $translations, 'translated', 'id' ), static fn( $id ) => str_starts_with( $id, 'acf_block:' ), ARRAY_FILTER_USE_KEY );
 		if ( $acf_values ) {
@@ -2066,7 +2162,12 @@ final class SWQ_AI_Translation_Pipeline {
 					$apply_input['translations'][ $index ]['translated'] = $field['input'];
 				}
 			}
+			$error = self::queued_source_error();
+			if ( $error ) { return $error; }
+			if ( self::overwrite_changed() ) { return new WP_Error( 'swq_auto_source_changed', 'The overwrite input changed before apply.' ); }
 			$result = self::with_adapter_escapes( $adapter_fields, static fn() => SlyTranslate\ClientTranslationWorkflowService::apply_single( $apply_input ) );
+			// The target now contains our own write. Media processing has a separate identity.
+			unset( self::$history_receipts['overwrite_key'] );
 			self::trace_event( 'apply_finished', [ 'result_type' => self::value_type( $result ), 'error_code' => is_wp_error( $result ) ? $result->get_error_code() : null ] );
 			if ( ! is_wp_error( $result ) ) {
 				if ( $existing_id && $existing_id !== (int) $result['translated_post_id'] ) {
@@ -2855,6 +2956,7 @@ final class SWQ_AI_Translation_Pipeline {
 		}
 
 		$expected_hash = hash( 'sha256', $validated_content );
+		if ( ! empty( self::$history_receipts['automatic_update'] ) ) { wp_cache_delete( $translated_post_id, 'posts' ); }
 		$stored_before = (string) get_post_field(
 			'post_content',
 			$translated_post_id,
@@ -2874,6 +2976,10 @@ final class SWQ_AI_Translation_Pipeline {
 		);
 
 		if ( ! hash_equals( $expected_hash, $before_hash ) ) {
+			// A second unguarded update could clobber an edit made after the adapter committed.
+			if ( ! empty( self::$history_receipts['automatic_update'] ) ) {
+				return new WP_Error( 'swq_overwrite_readback', 'The published body differs from the validated overwrite.' );
+			}
 			$preserve = static function ( $data, $postarr ) use ( $translated_post_id, $validated_content ) {
 				if ( (int) ( $postarr['ID'] ?? 0 ) === $translated_post_id ) { $data['post_content'] = wp_slash( $validated_content ); }
 				return $data;
