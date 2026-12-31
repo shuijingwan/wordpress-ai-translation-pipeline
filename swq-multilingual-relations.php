@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.31.3
+ * Version: 2026.12.31.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -1703,7 +1703,7 @@ final class SWQ_Multilingual_Relations {
 			$ids = implode( ',', array_map( 'intval', array_column( $relations[$member], 0 ) ) );
 			if ( '' === $ids ) { return false; }
 			$rows = $db->query( "SELECT tt.term_taxonomy_id,tt.taxonomy,tt.description,t.slug FROM {$wpdb->term_taxonomy} tt JOIN {$wpdb->terms} t ON t.term_id=tt.term_id
-				WHERE tt.term_taxonomy_id IN ($ids) AND tt.taxonomy IN ('language','post_translations') ORDER BY tt.term_taxonomy_id FOR SHARE" )->fetch_all();
+				WHERE tt.term_taxonomy_id IN ($ids) AND tt.taxonomy IN ('language','post_translations') ORDER BY tt.term_taxonomy_id LOCK IN SHARE MODE" )->fetch_all();
 			$found = $link = false;
 			foreach ( $rows as [ $tt, $taxonomy, $bytes, $slug ] ) {
 				if ( 'language' === $taxonomy ) {
