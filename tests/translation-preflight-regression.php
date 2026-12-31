@@ -26,6 +26,7 @@ foreach ( [
 	'这里选择的是www.example.test），在右侧',
 	'参照先www.example.test」、次の画面へ',
 	'参考www.example.test，继续阅读',
+	'Only on www.example.org/path/?x=1',
 	'See (https://example.test/a?x=1), then continue.',
 	'Voir https://example.test/a et continuer.',
 	'参照先は https://example.test/a です。',
@@ -38,6 +39,24 @@ foreach ( [
 $token = array_key_first( $map );
 $check( $invoke( 'restore_checked_urls', 'See' . $token . 'here', $map ) === 'See https://example.test/a here', 'separate adjoining Latin prose' );
 $check( is_wp_error( $invoke( 'restore_checked_urls', '参照' . $token . '）/path', $map ) ), 'ambiguous translated suffix remains blocked' );
+
+// A sentence stop after the subdomain label must survive both URL scans.
+$body = '<!-- wp:paragraph --><p>两者都在 www。打开 www.example.org/path/?x=1#test 即可核实。入口只设在 www。</p><!-- /wp:paragraph -->';
+$protected = $invoke( 'protect_content', $body, false, 'en' );
+$check( ! is_wp_error( $protected ) && 'www.example.org/path/?x=1#test' === $protected['map']['SWQURL000001END'], 'protect the complete www address' );
+$translated = strtr( $protected['payload'], [ '两者都在 www。打开' => 'Both were on www. If you open', '即可核实。入口只设在 www。' => 'you can check it. The entry point is only on www.' ] );
+$check( true === $invoke( 'validate_exact_urls', $protected['payload'], $translated ), 'www sentence stops before restoration' );
+$check( $invoke( 'restore_checked_urls', $translated, $protected['map'] ) === str_replace( 'SWQURL000001END', 'www.example.org/path/?x=1#test', $translated ), 'www sentence stops after restoration' );
+$check( $invoke( 'history_url_candidate_valid', $body, $protected, $translated, 'en' ), 'www sentence stops in Gutenberg' );
+$check( true === $invoke( 'validate_exact_urls', '子域名为 www。', 'The subdomain is www.' ), 'plain text sentence end' );
+foreach ( [
+	'Only on www.<em>example.org</em>', '<em>Only on www.</em>example.org',
+	'Only on www.SWQINLINE000001ENDexample.org', 'Only on www.SWQSTRUCT000001ENDexample.org',
+	'<code>Only on www. If you open</code>', 'Run GET www.', 'Run ping www.', 'Run dig www.', 'DNS CNAME www.',
+	'Only on https://www.', 'Only on www.example.org/path.', 'www.', 'Only on www. example.org', 'Only on www. Example.org',
+] as $ambiguous ) {
+	$check( 'punctuation_boundary' === ( $invoke( 'url_inventory', $ambiguous )['issues'][0]['reason'] ?? '' ), 'retain uncertain www boundary ' . $ambiguous );
+}
 
 // The model can introduce prose inside parentheses without changing the URL.
 $iri = 'https://example.test/動画/資料.mp4';

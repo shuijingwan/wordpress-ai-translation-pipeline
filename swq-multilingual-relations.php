@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.31.4
+ * Version: 2026.12.31.5
  */
 
 defined( 'ABSPATH' ) || exit;

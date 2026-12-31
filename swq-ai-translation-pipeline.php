@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ AI Translation Pipeline
  * Description: Multi-provider full-article translation pipeline for SlyTranslate, supporting GLM-5.3 and GPT-6.2 Sol Extra High with protected content, validation, exact post-content persistence, and Polylang media synchronization.
- * Version: 2026.12.31.4
+ * Version: 2026.12.31.5
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -4034,7 +4034,8 @@ REGEX;
 				&& preg_match( '~^https?://[a-z0-9.-]+/(?:[a-z0-9_/-]*\.\.\.|[a-z0-9_/-]*\?[a-z0-9_=-]+&amp;)$~iD', $visible ) ) {
 				$result['urls'][] = [ 'offset' => $cursor, 'value' => $visible, 'protect' => true, 'reason' => '' ];
 			} else {
-				self::scan_url_text( $visible, $cursor, false, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
+				$block_end = (bool) preg_match( '~^</(?:p|li|h[1-6]|td|th|blockquote|div)\s*>$~iD', $tag );
+				self::scan_url_text( $visible, $cursor, $block_end, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
 			}
 			self::inventory_tag_links( $tag, $offset, $owners, $result );
 			$previous_tag = $tag;
@@ -4051,7 +4052,7 @@ REGEX;
 			}
 			$cursor = $offset + strlen( $tag );
 		}
-		self::scan_url_text( substr( $text, $cursor ), $cursor, false, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
+		self::scan_url_text( substr( $text, $cursor ), $cursor, true, $code_depth > 0 || $paragraph_code, $escaped_code, $result );
 		return $result;
 	}
 
@@ -4123,27 +4124,27 @@ REGEX;
 	/** Escaped PHP/HTML examples can span ordinary <br> tags. Their explicit
 	 * delimiters establish code context without interpreting arbitrary // text.
 	 */
-	private static function scan_url_text( string $text, int $offset, bool $structured, bool $code, bool &$escaped_code, array &$result ): void {
+	private static function scan_url_text( string $text, int $offset, bool $block_end, bool $code, bool &$escaped_code, array &$result ): void {
 		self::inventory_link_examples( $text, $offset, $result );
 		$code = $code || self::has_program_line( $text );
 		$existing_tokens = substr( self::PROTECTED_TOKEN_REGEX, 1, -1 );
 		preg_match_all( '~&lt;(?:\?php\b|script\b|style\b|/script\b|/style\b)|\?&gt;|' . $existing_tokens . '~iu', $text, $markers, PREG_OFFSET_CAPTURE );
 		$cursor = 0;
 		foreach ( $markers[0] as [ $marker, $position ] ) {
-			self::scan_url_segment( substr( $text, $cursor, $position - $cursor ), $offset + $cursor, $structured, $code || $escaped_code, $result );
+			self::scan_url_segment( substr( $text, $cursor, $position - $cursor ), $offset + $cursor, false, $code || $escaped_code, $result );
 			if ( ! preg_match( self::PROTECTED_TOKEN_REGEX, $marker ) ) {
 				$escaped_code = ! str_starts_with( $marker, '&lt;/' ) && '?&gt;' !== $marker;
 			}
 			$cursor = $position + strlen( $marker );
 		}
-		self::scan_url_segment( substr( $text, $cursor ), $offset + $cursor, $structured, $code || $escaped_code, $result );
+		self::scan_url_segment( substr( $text, $cursor ), $offset + $cursor, false, $code || $escaped_code, $result, $block_end );
 	}
 
 	/** Ordered raw spans are shared by protection, exact comparison and diagnosis.
 	 * Ambiguous bare IRI suffixes are retained in full, never truncated at Han,
 	 * Kana or any other Unicode letter. Explicit quotes/attributes delimit IRIs.
 	 */
-	private static function scan_url_segment( string $text, int $base, bool $structured, bool $code, array &$result ): void {
+	private static function scan_url_segment( string $text, int $base, bool $structured, bool $code, array &$result, bool $block_end = false ): void {
 		if ( '' === $text ) { return; }
 		$starts = <<<'REGEX'
 ~(?:https?|wss?|ftp)://|(?:mailto|tel):|\{\{[\w.-]+\}\}|(?<![a-z0-9_./:-])www\.|(?<![a-z0-9_:/])//(?=[\p{L}\p{N}\[])|(?<![a-z0-9._%:/-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d+)?(?=/|[?#][a-z0-9._%\~-])|(?<![a-z0-9_:/])/(?!/)(?=[^\s<>"'\\]*\?[a-z0-9._%\~-]+=)|(?<![a-z0-9_:/])(?:[a-z0-9._%\~-]+/)*[a-z0-9._%\~-]*\?(?=[a-z0-9._%\~-]+=)~iu
@@ -4220,6 +4221,14 @@ REGEX;
 			$scheme_only = preg_match( '~^(?:https?|wss?|ftp)://$~iD', $raw );
 			$search = preg_match( '~\b(?:href|src|action)\s*=\s*["\x27]?$~iD', $before );
 			$example = preg_match( '~(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|curl)|(?:请求|地址|网址|URL|URI|error|invalid)\s*[:：])\s*$~iuD', $before );
+			// A bare label can end an English sentence. Require prose on the left
+			// and a new sentence or a real block end, never just a tag/token split.
+			if ( 'www.' === $raw && ! $structured && ! $code && ! $enclosed && ! $search && ! $example
+				&& preg_match( '/\b[a-z]+\h+[a-z]+\h+\z/i', $before )
+				&& ! preg_match( '/\b(?:ping|dig|host|nslookup|wget|ssh|ftp|telnet|cname)\h+\z/i', $before )
+				&& ( ( $block_end && '' === trim( $right ) ) || preg_match( '/\A\h+[A-Z][a-z]*(?=[\s,]|\z)/', $right ) ) ) {
+				continue;
+			}
 			$template = str_starts_with( $raw, '{{' ) || preg_match( '~^(?:https?:)?//\{\{[\w.-]+\}\}~i', $raw );
 			$package = preg_match( '~^[\w.-]+\.[a-z]{2,63}/[\w./\~+@-]+[,:;!?)]?$~iD', $raw )
 				&& ( preg_match( '~(?:\bgo\s+(?:get|install|mod\s+download)(?:\s+-[\w-]+)*|\b(?:package|import|module)|\bgo:\s*(?:downloading|extracting)|(?:软件包|模块|包路径|导入路径)\s*[:：]?)\s*["\x27]?$~iuD', $before )
