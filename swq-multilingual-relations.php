@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SWQ Multilingual Relations
  * Description: Safe Polylang translation groups, exact-name translated terms and recoverable tag merges.
- * Version: 2026.12.29.4
+ * Version: 2026.12.31.3
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -958,8 +958,10 @@ final class SWQ_Multilingual_Relations {
 			'swq_openai_tail_guard_invalid' => '模型未返回完整的正文结束标记。',
 			'swq_openai_output_truncated' => '模型输出达到完成令牌上限。',
 			'swq_openai_http_error' => '模型 API 返回非成功 HTTP 状态。',
+			'prompt_network_error' => '模型请求发生网络错误。先核对连接诊断和回执，尚未确认的请求须单独审核，不能直接重发。',
 			'swq_history_api_unconfirmed' => '原付费请求没有已核实的响应，需要检查回执后才能恢复。',
 			'swq_history_api_receipt_failed' => '无法持久化或验证 API 请求回执。',
+			'swq_article_not_reserved' => '当前单元在本地预约前停止，未发送。请核对任务、文章身份和既有回执后再恢复。',
 			'swq_field_translation_failed' => '标题、摘要或其他单字段翻译校验失败。',
 			'history_source_changed' => '原文内容身份或发布资格发生变化。',
 			'history_publish_identity' => '发布前核对失败，请检查源文和译文的发布资格、密码、语言关联和回执。',
@@ -980,7 +982,12 @@ final class SWQ_Multilingual_Relations {
 						'Original HTML tags or shortcodes changed during translation.' => 'swq_openai_markup_drift',
 					][ $result['error'] ?? '' ] ?? '';
 				}
-				if ( 'swq_openai_http_error' === $native && preg_match( '/\AGPT-6\.2 Sol returned HTTP ([1-5][0-9]{2})\.\z/', $result['error'] ?? '', $match ) ) {
+				if ( in_array( $run['notice_kind'] ?? '', [ 'post', 'overwrite' ], true ) && self::connection_failure( $result ) ) {
+					$diagnosis['connection'] = 'not_submitted' === ( $result['connection_failure']['classification'] ?? '' ) ? 'not_submitted' : 'uncertain';
+					$detail = 'not_submitted' === $diagnosis['connection']
+						? ' 连接失败发生在提交前，已停止自动重试。'
+						: ' 请求是否提交尚未确认，禁止自动重发。';
+				} elseif ( 'swq_openai_http_error' === $native && preg_match( '/\AGPT-6\.2 Sol returned HTTP ([1-5][0-9]{2})\.\z/', $result['error'] ?? '', $match ) ) {
 					$detail = ' HTTP ' . $match[1] . '。';
 				} elseif ( 'swq_field_translation_failed' === $native && preg_match( '/\breason=([a-z0-9_]{1,100})\./D', $result['error'] ?? '', $match ) ) {
 					$detail = ' 校验原因代码：' . $match[1] . '。';
@@ -1032,6 +1039,7 @@ final class SWQ_Multilingual_Relations {
 					$notice['task_key'] = $run['task_key'];
 					$notice['event_id'] = $run['error']['event_id'];
 					$notice['term_id'] = $run['term_id'];
+					if ( isset( $diagnosis['connection'] ) ) { $notice['connection'] = $diagnosis['connection']; }
 				}
 				if ( 'term' === $kind ) {
 					$link = $term instanceof WP_Term ? get_term_link( $term ) : '';
@@ -1203,7 +1211,9 @@ final class SWQ_Multilingual_Relations {
 				'底层错误：' . ( $notice['native_code'] ?: '未记录独立的底层错误码' ),
 				'说明：' . $notice['explanation'], '通知事件：' . $id,
 				'先核对任务、原生队列、已有译文和付费回执。派发或请求未确认时禁止直接重试。',
-				'仅在满足恢复条件并获授权后使用 ' . $resume . ' --target=' . $notice['target'],
+				isset( $notice['connection'] )
+					? '先进行只读审核，确认回执并获得单次授权后才能恢复。审核命令为 wp swq multilingual auto review-connection --task=' . $notice['task_key'] . ' --target=' . $notice['target']
+					: '仅在满足恢复条件并获授权后使用 ' . $resume . ' --target=' . $notice['target'],
 			] ) );
 			if ( ! empty( $notice['diagnosis_lines'] ) ) {
 				$source = get_post( $notice['source_id'] );
@@ -1301,7 +1311,7 @@ final class SWQ_Multilingual_Relations {
 		if ( $job_id !== $run['job_id'] ) { return [ 'allowed' => false ]; }
 		if ( 'running' !== $run['status'] || $source_id !== ( $run['ids'][ $run['cursor'] ] ?? null ) ) { return [ 'allowed' => false ]; }
 		$stale = ! self::queued_source_current( $source_id, $run['source_hash'] );
-		return [ 'article_id' => $source_id, 'article_hash' => $run['source_hash'], 'allowed' => ! $stale, 'stale' => $stale, 'source_id' => $source_id, 'target' => $target, 'plan' => $run['plan'], 'retry_confirmed' => $source_id === ( $run['retry_source_id'] ?? 0 ) ];
+		return [ 'cursor' => $run['cursor'], 'source_group' => $run['source_group'], 'article_id' => $source_id, 'article_hash' => $run['source_hash'], 'allowed' => ! $stale, 'stale' => $stale, 'source_id' => $source_id, 'target' => $target, 'plan' => $run['plan'], 'retry_confirmed' => $source_id === ( $run['retry_source_id'] ?? 0 ) ];
 	}
 
 	/** The configured opt-in set is intersected with the currently registered languages. */
@@ -1350,7 +1360,11 @@ final class SWQ_Multilingual_Relations {
 			}
 			$hash = $edit ? self::edit_hash( $source ) : self::history_source_identity( $source );
 			$entry = [ 'status' => 'pending', 'source_hash' => $hash, 'source_group' => $group, 'target_id' => $existing ];
-			if ( $edit ) { $entry['target_hash'] = self::target_hash( get_post( $existing ) ); }
+			if ( $existing ) {
+				$translated = self::fresh_post( $existing );
+				if ( ! $translated ) { return new WP_Error( 'swq_overwrite_target_missing', 'The overwrite target is missing.' ); }
+				$entry['target_hash'] = self::target_hash( $translated );
+			}
 			$prefix = 'swq_ml_auto_task_ordinary_' . $id . '_' . $target . '_';
 			$newer = false;
 			foreach ( array_reverse( self::auto_task_keys( $prefix ) ) as $key ) {
@@ -1439,7 +1453,8 @@ final class SWQ_Multilingual_Relations {
 		if ( ! $source || is_wp_error( $group ) || (int) ( $group[$target] ?? 0 ) !== $entry['target_id']
 			|| ! current_user_can( 'edit_post', $id ) || ( $entry['target_id'] && ! current_user_can( 'edit_post', $entry['target_id'] ) ) ) { return false; }
 		if ( empty( $task['automatic_update'] ) ) {
-			return $entry['source_group'] === $group && hash_equals( $entry['source_hash'], self::history_source_identity( $source ) );
+			return $entry['source_group'] === $group && hash_equals( $entry['source_hash'], self::history_source_identity( $source ) )
+				&& ( ! isset( $entry['target_hash'] ) || ( $existing && hash_equals( $entry['target_hash'], self::target_hash( $existing ) ) ) );
 		}
 		return self::auto_enabled( 'post' ) && in_array( $target, self::auto_targets(), true ) && self::update_source( $id )
 			&& ! array_diff_assoc( $entry['source_group'], $group ) && self::public_post( $existing )
@@ -1601,6 +1616,116 @@ final class SWQ_Multilingual_Relations {
 				: in_array( $job['status'], [ 'queued', 'running' ], true ) && 0 === $job['processed'] && [] === $job['results'] );
 	}
 
+	/** First publication can gain a sibling language while the operator investigates.
+	 * Pin the complete current group for the retry, including any new siblings. */
+	private static function connection_identity( string $key, array $task, string $target ): string {
+		$id = $task['source_id'];
+		$entry = $task['targets'][$target];
+		$group = self::group( 'post', $id );
+		if ( is_wp_error( $group ) || empty( $entry['source_hash'] ) || empty( $entry['source_group'] )
+			|| array_diff_assoc( $entry['source_group'], $group ) || ! current_user_can( 'edit_post', $id ) ) { return ''; }
+		if ( 'post' === $task['kind'] ) {
+			if ( isset( $group[$target] ) || ! self::auto_enabled( 'post' ) || ! in_array( $target, self::auto_targets(), true )
+				|| ! self::queued_source_current( $id, $entry['source_hash'] ) ) { return ''; }
+		} elseif ( empty( $task['options']['overwrite'] ) || empty( $entry['target_hash'] ) || ! self::ordinary_identity( $task, $target, $entry ) ) {
+			return '';
+		}
+		return self::connection_digest( $key, $task, $target, $group );
+	}
+
+	/** Use identical bytes for the preview and the authoritative locked comparison. */
+	private static function connection_digest( string $key, array $task, string $target, array $group ): string {
+		$entry = $task['targets'][$target];
+		return hash( 'sha256', serialize( [ $key, $task['source_id'], $target, $task['actor'], self::auto_job_options( $key, $task ),
+			$entry['source_hash'], $group, $entry['target_hash'] ?? '', ! empty( $task['automatic_update'] ), $entry['markup_source'] ?? '' ] ) );
+	}
+
+	/** Recheck the live task, actor and group immediately before persisting a retry or spending it. */
+	public static function auto_connection_current( array $scope, string $identity, string $job_id ): bool {
+		return true === self::locked( static function () use ( $scope, $identity, $job_id ) {
+			$key = $scope['connection_task'];
+			$task = self::option( $key, [] );
+			$target = $scope['target'];
+			$entry = $task['targets'][$target] ?? [];
+			return '' !== $identity && 'queued' === ( $entry['status'] ?? '' ) && $job_id === $entry['job_id']
+				&& $task['actor'] === get_current_user_id() && $task['source_id'] === $scope['source_id']
+				&& ( $entry['connection_review'] ?? null ) === ( $scope['connection_review'] ?? null )
+				&& self::auto_job_matches( self::history_native_job( $job_id ), $job_id, $key, $task, $target )
+				&& hash_equals( $identity, self::connection_identity( $key, $task, $target ) );
+		} );
+	}
+
+	/** Called only on the pinned reservation transaction. Lock the full relationship
+	 * ranges, including absent relationships, before reading Polylang's group rows. */
+	public static function lock_connection_inputs( mysqli $db, array $scope, array $task, array $worker ): bool {
+		global $wpdb;
+		$id = $scope['source_id'];
+		$lang = $scope['target'];
+		$auto = isset( $scope['connection_task'] );
+		$entry = $auto ? $task['targets'][$lang] : $task;
+		$group = $entry['source_group'] ?? [];
+		// Pin the complete group used by connection_identity(), including new
+		// siblings. Manual overwrites and history still require the exact snapshot.
+		if ( $auto && ( 'post' === $task['kind'] || ! empty( $task['automatic_update'] ) ) ) {
+			if ( ! $group || array_diff_assoc( $group, $worker['group'] ) ) { return false; }
+			$group = $worker['group'];
+		}
+		if ( ( $group[self::CANONICAL_TAG_LANGUAGE] ?? null ) !== $id || empty( $entry['source_hash'] )
+			|| ( $group[$lang] ?? 0 ) !== ( $entry['target_id'] ?? 0 ) ) { return false; }
+		if ( $auto ) {
+			$key = $scope['connection_task'];
+			$identity = self::connection_digest( $key, $task, $lang, $group );
+			if ( $task['source_id'] !== $id || 'queued' !== $entry['status'] || $identity !== $worker['source_hash'] ) { return false; }
+		} elseif ( 'running' !== $task['status'] || $task['plan'] !== $scope['plan'] || $task['target'] !== $lang
+			|| ( $task['ids'][$task['cursor']] ?? 0 ) !== $id || isset( $task['published'][$id] )
+			|| $task['source_hash'] !== $worker['source_hash'] || $task['cursor'] !== $scope['cursor'] || $group !== $scope['source_group'] ) { return false; }
+
+		$members = array_map( 'intval', $group );
+		asort( $members, SORT_NUMERIC );
+		$posts = $relations = [];
+		foreach ( $members as $member ) {
+			$row = $db->query( "SELECT * FROM {$wpdb->posts} WHERE ID=$member FOR UPDATE" )->fetch_object();
+			if ( ! $row || 'post' !== $row->post_type ) { return false; }
+			$row->ID = (int) $row->ID;
+			$posts[$member] = new WP_Post( $row );
+			$relations[$member] = $db->query( "SELECT term_taxonomy_id FROM {$wpdb->term_relationships} FORCE INDEX (PRIMARY) WHERE object_id=$member ORDER BY term_taxonomy_id FOR UPDATE" )->fetch_all();
+		}
+		$source = $posts[$id];
+		$hash = ! empty( $task['automatic_update'] ) ? self::edit_hash( $source ) : self::history_source_identity( $source );
+		if ( $entry['source_hash'] !== $hash || ( ( ! $auto || 'post' === $task['kind'] || ! empty( $task['automatic_update'] ) ) && ! self::public_post( $source ) ) ) { return false; }
+		if ( isset( $group[$lang] ) ) {
+			$target = $posts[$group[$lang]];
+			if ( ( ! empty( $task['automatic_update'] ) && ! self::public_post( $target ) )
+				|| ( isset( $entry['target_hash'] ) && $entry['target_hash'] !== self::target_hash( $target ) ) ) { return false; }
+		}
+		$shared = null;
+		foreach ( $members as $language => $member ) {
+			$ids = implode( ',', array_map( 'intval', array_column( $relations[$member], 0 ) ) );
+			if ( '' === $ids ) { return false; }
+			$rows = $db->query( "SELECT tt.term_taxonomy_id,tt.taxonomy,tt.description,t.slug FROM {$wpdb->term_taxonomy} tt JOIN {$wpdb->terms} t ON t.term_id=tt.term_id
+				WHERE tt.term_taxonomy_id IN ($ids) AND tt.taxonomy IN ('language','post_translations') ORDER BY tt.term_taxonomy_id FOR SHARE" )->fetch_all();
+			$found = $link = false;
+			foreach ( $rows as [ $tt, $taxonomy, $bytes, $slug ] ) {
+				if ( 'language' === $taxonomy ) {
+					if ( $found || $language !== $slug ) { return false; }
+					$found = true;
+				} else {
+					$raw = @unserialize( $bytes, [ 'allowed_classes' => false ] );
+					if ( $link || ! is_array( $raw ) || self::map( $raw ) !== $group || ( null !== $shared && $shared !== $tt ) ) { return false; }
+					$link = true;
+					$shared = $tt;
+				}
+			}
+			if ( ! $found || ( count( $members ) > 1 && ! $link ) ) { return false; }
+		}
+		if ( null !== $shared ) {
+			$tt = (int) $shared;
+			$links = $db->query( "SELECT object_id FROM {$wpdb->term_relationships} FORCE INDEX (term_taxonomy_id) WHERE term_taxonomy_id=$tt ORDER BY object_id FOR UPDATE" )->fetch_all();
+			if ( array_map( 'intval', array_column( $links, 0 ) ) !== array_values( $members ) ) { return false; }
+		}
+		return true;
+	}
+
 	/** Adopt a job whose native enqueue committed immediately before its pointer was saved. */
 	public static function auto_worker_scope( string $target, string $job_id, int $id, string $key ) {
 		return self::locked( static function () use ( $target, $job_id, $id, $key ) {
@@ -1616,18 +1741,27 @@ final class SWQ_Multilingual_Relations {
 				if ( ! self::put_option( $key, $task ) ) { return [ 'allowed' => false ]; }
 			}
 			if ( 'queued' !== ( $entry['status'] ?? '' ) || $job_id !== ( $entry['job_id'] ?? '' ) ) { return [ 'allowed' => false ]; }
+			$connection = [];
+			if ( 'post' === $task['kind'] || ! empty( $task['options']['overwrite'] ) ) {
+				$connection = [
+					'connection_task' => $key, 'connection_review' => $entry['connection_review'] ?? null,
+					'connection_identity' => self::connection_identity( $key, $task, $target ),
+				];
+			}
 			if ( 'ordinary' === $task['kind'] ) {
-				$scope = [];
-				if ( ! self::ordinary_identity( $task, $target, $entry ) ) { $scope = [ 'allowed' => false, 'stale' => true ]; }
+				$scope = $connection;
+				// Pre-upgrade manual tasks have no target snapshot. Keep their original
+				// identity checks, but never arm a connection retry for them.
+				$current = isset( $entry['target_hash'] ) ? ! empty( $connection['connection_identity'] ) : self::ordinary_identity( $task, $target, $entry );
+				if ( ! $current ) { $scope += [ 'allowed' => false, 'stale' => true ]; }
 				if ( $entry['target_id'] ) {
 					$scope += [ 'overwrite_key' => $key, 'job_id' => $job_id, 'automatic_update' => ! empty( $task['automatic_update'] ) ];
 				}
 				return $scope + [ 'allowed' => true, 'source_id' => $id, 'target' => $target, 'coordinator' => $target, 'plan' => hash( 'sha256', $key ), 'receipt_prefix' => 'swq_ml_ordinary_api_', 'retry_confirmed' => ! empty( $entry['retry_confirmed'] ) ];
 			}
-			$scope = self::auto_scope( $key, $task, $target );
+			$scope = self::auto_scope( $key, $task, $target ) + $connection;
 			$scope += [ 'article_id' => $id, 'article_hash' => $entry['source_hash'] ];
-			if ( ! self::auto_enabled( 'post' ) || ! in_array( $target, self::auto_targets(), true )
-				|| ! self::queued_source_current( $id, $entry['source_hash'] ) ) {
+			if ( empty( $connection['connection_identity'] ) ) {
 				return [ 'allowed' => false, 'stale' => true ] + $scope;
 			}
 			if ( $scope['retry_confirmed'] && isset( $entry['markup_source'] ) ) {
@@ -1711,7 +1845,7 @@ final class SWQ_Multilingual_Relations {
 			if ( 'completed' !== $job['status'] ) {
 				// Only the authenticated worker may settle a stale native item.
 				$args = [ $entry['job_id'], $id ];
-				if ( ! wp_next_scheduled( SlyTranslate\TranslationQueue::WORKER_HOOK, $args ) && true !== wp_schedule_single_event( time(), SlyTranslate\TranslationQueue::WORKER_HOOK, $args, true ) ) { return new WP_Error( 'swq_auto_schedule_failed', 'Could not reschedule the original native job.' ); }
+				if ( ! wp_next_scheduled( SlyTranslate\TranslationQueue::WORKER_HOOK, $args ) && true !== wp_schedule_single_event( max( time(), (int) ( $job['swq_connect_retry']['not_before'] ?? 0 ) ), SlyTranslate\TranslationQueue::WORKER_HOOK, $args, true ) ) { return new WP_Error( 'swq_auto_schedule_failed', 'Could not reschedule the original native job.' ); }
 				return $entry;
 			}
 			if ( 'swq_auto_source_changed' === ( $job['results'][0]['error_code'] ?? '' ) ) { return new WP_Error( 'swq_auto_source_changed', 'The queued source or target changed.' ); }
@@ -1741,6 +1875,9 @@ final class SWQ_Multilingual_Relations {
 			$receipt = self::history_publish( [ 'target' => $target, 'source_hash' => $entry['source_hash'], 'source_group' => $entry['source_group'] ], $id, $job['results'][0] );
 			if ( is_wp_error( $receipt ) ) { return $receipt; }
 			return array_merge( $entry, [ 'status' => 'completed', 'receipt' => $receipt ] );
+		}
+		if ( isset( $entry['connection_review'] ) && $entry['connection_review']['source_hash'] !== self::connection_identity( $key, $task, $target ) ) {
+			return new WP_Error( 'swq_auto_source_changed', 'The approved source, group or target changed before dispatch.' );
 		}
 		$source = get_post( $id );
 		$group = self::group( 'post', $id );
@@ -1865,8 +2002,104 @@ final class SWQ_Multilingual_Relations {
 		return false;
 	}
 
-	public static function auto_resume( string $key, string $target ) {
-		return self::locked( static function () use ( $key, $target ) {
+	private static function connection_failure( array $result ): bool {
+		$code = $result['error_code'] ?? '';
+		return isset( $result['connection_failure'] ) || 'prompt_network_error' === $code
+			|| ( 'swq_field_translation_failed' === $code && str_contains( $result['error'] ?? '', 'reason=prompt_network_error.' ) );
+	}
+
+	/** Only V1's terminal, pre-transport prefix mismatch can move the review pointer back.
+	 * The original job, unused reservation and all ordered successes are independently checked below. */
+	private static function correction_origin( string $key, array $task, string $target, array $current, array $options ): ?array {
+		$entry = $task['targets'][$target];
+		$prior = $entry['connection_review'] ?? [];
+		$failure = $current['results'][0];
+		if ( 'post' !== $task['kind'] || ! isset( $options['prior'], $options['receipt'] ) || isset( $prior['review_version'] ) || isset( $prior['supersedes'] )
+			|| 'swq_field_translation_failed' !== ( $failure['error_code'] ?? '' )
+			|| ! preg_match( '/^Field translation failed: field=(title|excerpt), unit_id=.+, reason=prompt_network_error\./', $failure['error'] ?? '' )
+			|| empty( $prior['approved_by'] ) || empty( $prior['event'] ) || empty( $prior['approved_at'] ) || true !== ( $prior['accepted_uncertainty'] ?? null )
+			|| ! preg_match( '/^[a-f0-9]{64}$/D', $prior['evidence_sha256'] ?? '' ) || empty( $prior['job'] )
+			|| $current['id'] === $prior['job'] || $prior['task'] !== $key || $prior['target'] !== $target
+			|| $prior['source_id'] !== $task['source_id'] || $prior['receipt'] !== $options['receipt']
+			|| $prior['source_hash'] !== self::connection_identity( $key, $task, $target ) ) { return null; }
+		$preview = $prior;
+		unset( $preview['review_sha256'], $preview['evidence_sha256'], $preview['accepted_uncertainty'], $preview['approved_by'], $preview['approved_at'] );
+		if ( ( $prior['review_sha256'] ?? '' ) !== hash( 'sha256', serialize( $preview ) ) ) { return null; }
+		$origin = self::history_native_job( $prior['job'] );
+		if ( ! self::auto_job_matches( $origin, $prior['job'], $key, $task, $target )
+			|| hash( 'sha256', serialize( $origin ) ) !== $prior['job_sha256'] || 'completed' !== $origin['status']
+			|| 1 !== $origin['failed'] || $origin['succeeded'] || $origin['skipped'] || isset( $origin['results'][0]['connection_failure'] )
+			|| 'failed' !== $origin['results'][0]['status'] || 0 !== $origin['results'][0]['translated_post_id']
+			|| ! self::connection_failure( $origin['results'][0] ) || $origin['created_at'] > $current['created_at'] ) { return null; }
+		$proof = SWQ_AI_Translation_Pipeline::auto_connection_proof( $origin, $options );
+		if ( is_wp_error( $proof ) || ! is_array( $prior['prior'] ?? null ) || $proof['prior'] === $prior['prior'] ) { return null; }
+		// V1 wrapped the first refused request as prompt_network_error. Require the
+		// exact first divergent field as well as unchanged receipts and zero consumption.
+		$offset = 0;
+		while ( isset( $proof['prior'][$offset] ) && $proof['prior'][$offset] === ( $prior['prior'][$offset] ?? null ) ) { ++$offset; }
+		if ( ! isset( $proof['prior'][$offset] ) || $offset > 1
+			|| ! str_contains( $failure['error'], 'field=' . ( $offset ? 'excerpt' : 'title' ) . ',' ) ) { return null; }
+		foreach ( $proof as $field => $value ) {
+			if ( 'prior' !== $field && ( $preview[$field] ?? null ) !== $value ) { return null; }
+		}
+		foreach ( $prior['prior'] as $pair ) {
+			if ( ! in_array( $pair, $proof['prior'], true ) ) { return null; }
+		}
+		return $proof + [ 'supersedes' => $prior, 'rejected_job' => $current['id'],
+			'rejected_job_sha256' => hash( 'sha256', serialize( $current ) ) ];
+	}
+
+	/** Preview only. Resume recomputes this same approval under the coordinator lock. */
+	public static function auto_connection_review( string $key, string $target, array $options = [] ) {
+		return self::locked( static function () use ( $key, $target, $options ) {
+			$denied = new WP_Error( 'swq_auto_review_denied', 'Verify the failed task, original native job, source, target and queue before approval.' );
+			if ( PHP_SAPI !== 'cli' || ! current_user_can( 'manage_options' ) || ! current_user_can( 'publish_posts' )
+				|| ! str_starts_with( $key, 'swq_ml_auto_task_' ) || ! in_array( $target, pll_languages_list( [ 'fields' => 'slug' ] ), true ) ) { return $denied; }
+			$task = self::option( $key, [] );
+			$entry = $task['targets'][$target] ?? [];
+			if ( 'failed' !== ( $entry['status'] ?? '' ) || 'swq_auto_native_failed' !== ( $entry['error'] ?? '' )
+				|| empty( $entry['job_id'] ) || empty( $entry['failure_event']['event_id'] )
+				|| ( 'post' !== $task['kind'] && ( 'ordinary' !== $task['kind'] || empty( $task['options']['overwrite'] ) ) ) ) { return $denied; }
+			$job = self::history_native_job( $entry['job_id'] );
+			$result = $job['results'][0] ?? [];
+			if ( ! self::auto_job_matches( $job, $entry['job_id'], $key, $task, $target ) || 'completed' !== $job['status']
+				|| 1 !== $job['failed'] || $job['succeeded'] || $job['skipped'] || 'failed' !== ( $result['status'] ?? '' )
+				|| 0 !== ( $result['translated_post_id'] ?? null )
+				|| false !== self::native_occupancy( $target ) ) { return $denied; }
+			$identity = self::connection_identity( $key, $task, $target );
+			if ( '' === $identity ) { return $denied; }
+			$previous = $entry['connection_review'] ?? null;
+			if ( null !== $previous && ! isset( $result['connection_failure'] ) ) {
+				$proof = self::correction_origin( $key, $task, $target, $job, $options );
+				if ( ! $proof ) { return $denied; }
+			} else {
+				if ( ! self::connection_failure( $result ) ) { return $denied; }
+				$proof = SWQ_AI_Translation_Pipeline::auto_connection_proof( $job, $options );
+				if ( null !== $previous && ! is_wp_error( $proof ) ) {
+					// A later unit needs its own failure proof. The spent approval must
+					// be part of the exact ordered 200 prefix verified for this failure.
+					if ( ! isset( $previous['receipt'], $previous['event'], $previous['job'], $previous['source_hash'], $previous['plan'],
+						$previous['task'], $previous['target'], $previous['source_id'] ) ) { return $denied; }
+					$name = $previous['receipt'];
+					if ( ! in_array( $name, array_column( $proof['prior'], 0 ), true ) ) { return $denied; }
+					$paid = self::option( $name, [] );
+					if ( $name === $proof['receipt'] || $previous['event'] === $entry['failure_event']['event_id']
+						|| $previous['job'] === $job['id'] || $previous['source_hash'] !== $identity || $previous['plan'] !== $proof['plan']
+						|| $previous['task'] !== $key || $previous['target'] !== $target || $previous['source_id'] !== $task['source_id']
+						|| empty( $paid['review']['consumed_at'] ) || ( $paid['review']['review_sha256'] ?? '' ) !== hash( 'sha256', serialize( $previous ) )
+						|| ! in_array( [ $name, hash( 'sha256', serialize( $paid ) ) ], $proof['prior'], true ) ) { return $denied; }
+					$proof['previous'] = $previous;
+				}
+			}
+			if ( is_wp_error( $proof ) ) { return $proof; }
+			$proof += [ 'review_version' => 2, 'task' => $key, 'target' => $target, 'source_id' => $task['source_id'], 'target_id' => $entry['target_id'] ?? 0,
+				'source_hash' => $identity, 'event' => $entry['failure_event']['event_id'] ];
+			return $proof + [ 'review_sha256' => hash( 'sha256', serialize( $proof ) ) ];
+		} );
+	}
+
+	public static function auto_resume( string $key, string $target, array $options = [] ) {
+		return self::locked( static function () use ( $key, $target, $options ) {
 			if ( ! current_user_can( 'publish_posts' ) || ! str_starts_with( $key, 'swq_ml_auto_task_' ) ) { return new WP_Error( 'swq_auto_resume_invalid', 'Invalid task or target.' ); }
 			$task = self::option( $key, [] );
 			$entry = $task['targets'][$target] ?? [];
@@ -1876,10 +2109,27 @@ final class SWQ_Multilingual_Relations {
 			if ( ! empty( $entry['job_id'] ) && ! self::auto_job_matches( $job, $entry['job_id'], $key, $task, $target ) ) {
 				return new WP_Error( 'swq_auto_resume_unconfirmed', 'Verify the original native job before resuming.' );
 			}
-			// The coordinator loses the previous job pointer on requeue. Only arm
-			// receipt-only replay for the same post, failure, language and revision.
+			// The previous native pointer is lost on requeue. Bind any review before that transition.
 			$markup_source = $entry['markup_source'] ?? null;
 			$result = $job['results'][0] ?? [];
+			$review = $entry['connection_review'] ?? null;
+			if ( $review && ( $review['source_hash'] ?? '' ) !== self::connection_identity( $key, $task, $target ) ) {
+				return new WP_Error( 'swq_auto_resume_unconfirmed', 'The approved article identity has changed.' );
+			}
+			$network = ( 'post' === $task['kind'] || ! empty( $task['options']['overwrite'] ) ) && self::connection_failure( $result );
+			if ( $network || array_intersect_key( $options, array_flip( [ 'receipt', 'prior', 'review-sha256', 'evidence-sha256', 'accept-possible-charge' ] ) ) ) {
+				if ( true !== ( $options['accept-possible-charge'] ?? false ) || ! preg_match( '/^[a-f0-9]{64}$/D', $options['evidence-sha256'] ?? '' )
+					|| empty( $options['review-sha256'] ) ) {
+					return new WP_Error( 'swq_auto_resume_unconfirmed', 'Inspect the transport receipts with auto review-connection before authorizing a single request.' );
+				}
+				$review = self::auto_connection_review( $key, $target, $options );
+				if ( is_wp_error( $review ) ) { return $review; }
+				if ( ! is_string( $options['review-sha256'] ) || ! hash_equals( $review['review_sha256'], $options['review-sha256'] ) ) {
+					return new WP_Error( 'swq_auto_review_changed', 'The reviewed request or task changed.' );
+				}
+				$review += [ 'evidence_sha256' => $options['evidence-sha256'], 'accepted_uncertainty' => true,
+					'approved_by' => get_current_user_id(), 'approved_at' => gmdate( 'c' ) ];
+			}
 			if ( 'post' === $task['kind'] && 'swq_auto_native_failed' === ( $entry['error'] ?? '' )
 				&& ( ! $job || 'swq_openai_markup_drift' === ( $result['error_code'] ?? '' ) || null !== $markup_source ) ) {
 				if ( ! $job || 'completed' !== $job['status'] || 1 !== $job['failed'] || $job['succeeded'] || $job['skipped']
@@ -1908,6 +2158,12 @@ final class SWQ_Multilingual_Relations {
 					$entry['markup_source'] = $markup_source;
 				}
 			}
+			if ( $review ) {
+				// Approval and pending state commit together. No separate replay queue.
+				$entry['connection_review'] = $review;
+				$entry['source_hash'] = $task['targets'][$target]['source_hash'];
+				$entry['source_group'] = $task['targets'][$target]['source_group'];
+			}
 			unset( $entry['error'], $entry['message'], $entry['failure_event'] ); $entry['retry_confirmed'] = true;
 			$task['targets'][$target] = $entry;
 			if ( ! self::schedule_history_run( $ordinary ? $target : self::option( 'swq_ml_auto_coordinator', '' ) ) || ! self::put_option( $key, $task ) ) { return new WP_Error( 'swq_auto_resume_failed', 'Could not persist or schedule the item.' ); }
@@ -1935,14 +2191,14 @@ final class SWQ_Multilingual_Relations {
 					$job = self::history_native_job( $run['job_id'] );
 					$id = $run['ids'][ $run['cursor'] ];
 					if ( ! $job || 'cancelled' === $job['status'] ) { self::history_block( $key, $run, 'history_job_missing_or_cancelled' ); return; }
-					if ( ! in_array( $job['status'], [ 'queued', 'running', 'completed' ], true ) || $job['id'] !== $run['job_id'] || $job['target_language'] !== $target || $job['post_ids'] !== [ $id ] || ( $job['options']['history_plan'] ?? '' ) !== $run['plan'] ) {
+					if ( ( $job['user_id'] ?? null ) !== $run['actor'] || ! in_array( $job['status'], [ 'queued', 'running', 'completed' ], true ) || $job['id'] !== $run['job_id'] || $job['target_language'] !== $target || $job['post_ids'] !== [ $id ] || ( $job['options']['history_plan'] ?? '' ) !== $run['plan'] ) {
 						self::history_block( $key, $run, 'swq_history_job_identity' ); return;
 					}
 					if ( 'completed' !== $job['status'] ) {
 						// Let the original worker settle a stale identity without transport.
 						// A blocked run with an unfinished native item cannot be resumed.
 						$args = [ $run['job_id'], $id ];
-						if ( ! wp_next_scheduled( SlyTranslate\TranslationQueue::WORKER_HOOK, $args ) && true !== wp_schedule_single_event( time(), SlyTranslate\TranslationQueue::WORKER_HOOK, $args, true ) ) { self::history_block( $key, $run, 'history_worker_reschedule_failed' ); }
+						if ( ! wp_next_scheduled( SlyTranslate\TranslationQueue::WORKER_HOOK, $args ) && true !== wp_schedule_single_event( max( time(), (int) ( $job['swq_connect_retry']['not_before'] ?? 0 ) ), SlyTranslate\TranslationQueue::WORKER_HOOK, $args, true ) ) { self::history_block( $key, $run, 'history_worker_reschedule_failed' ); }
 						return;
 					}
 					if ( 'history_source_changed' === ( $job['results'][0]['error_code'] ?? '' ) ) { self::history_block( $key, $run, 'history_source_changed' ); return; }
@@ -1971,6 +2227,10 @@ final class SWQ_Multilingual_Relations {
 					if ( ! $source || ! self::update_source( $id ) ) { self::history_block( $key, $run, 'history_source_changed' ); return; }
 					$group = self::group( 'post', $id );
 					if ( is_wp_error( $group ) ) { self::history_block( $key, $run, $group->get_error_code() ); return; }
+					if ( ! SWQ_AI_Translation_Pipeline::history_retry_current( $run, $group, self::history_source_identity( $source ) ) ) {
+						self::history_block( $key, $run, 'history_review_identity_changed' );
+						return;
+					}
 					if ( isset( $group[$target] ) ) {
 						$existing = self::fresh_post( $group[$target] );
 						if ( ! self::public_post( $existing ) || ( '' !== trim( $source->post_content ) && '' === trim( $existing->post_content ) ) ) { self::history_block( $key, $run, 'history_existing_target_requires_review' ); return; }
@@ -3101,7 +3361,13 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
 	} );
 	WP_CLI::add_command( 'swq multilingual auto', static function ( $args, $options ) {
-		$result = 'resume' === ( $args[0] ?? 'status' ) ? SWQ_Multilingual_Relations::auto_resume( $options['task'] ?? '', sanitize_key( $options['target'] ?? '' ) ) : SWQ_Multilingual_Relations::auto_status( (int) ( $options['source'] ?? 0 ) );
+		$key = $options['task'] ?? '';
+		$target = sanitize_key( $options['target'] ?? '' );
+		$result = match ( $args[0] ?? 'status' ) {
+			'resume' => SWQ_Multilingual_Relations::auto_resume( $key, $target, $options ),
+			'review-connection' => SWQ_Multilingual_Relations::auto_connection_review( $key, $target, $options ),
+			default => SWQ_Multilingual_Relations::auto_status( (int) ( $options['source'] ?? 0 ) ),
+		};
 		if ( is_wp_error( $result ) ) { WP_CLI::error( $result->get_error_message() ); }
 		WP_CLI::line( wp_json_encode( $result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT ) );
 	} );
